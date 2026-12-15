@@ -65,7 +65,11 @@ Configuration is via the `MDART_*` environment variables shown in
 - **Session & brute-force limits:** unlock cookies expire server-side after 24h
   and are immediately invalidated when a document's password changes. `mdart`
   caps Argon2id concurrency and rate-limits `/unlock` in-memory; reverse-proxy
-  rate limiting is still recommended on public deployments.
+  rate limiting is still recommended on public deployments. Behind a reverse
+  proxy set `MDART_TRUST_PROXY=true` (or `-trust-proxy`) so the limiter keys on
+  the client IP from `X-Forwarded-For` (rightmost entry, as appended by Traefik,
+  Caddy, nginx, HAProxy) or `X-Real-IP`; leave it off when mdart is reachable
+  directly so those headers cannot be spoofed.
 - **Expiry:** expired documents return 404 immediately and are purged by a
   background hourly sweeper (`MDART_SWEEP_INTERVAL`, `0` disables) or on demand
   via `mdart cleanup --expired`.

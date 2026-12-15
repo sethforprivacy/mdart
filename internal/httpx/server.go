@@ -41,6 +41,7 @@ type Config struct {
 	CookieSecret []byte
 	CookieSecure bool
 	MaxBody      int64
+	TrustProxy   bool          // trust X-Forwarded-For / X-Real-IP from a reverse proxy
 	UnlockLimit  int           // max unlock attempts per window per (ip, doc); default 10
 	UnlockWindow time.Duration // rate-limit window; default 5m
 	Now          func() time.Time
@@ -321,19 +322,73 @@ func (s *Server) unlock(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) allowUnlock(r *http.Request, docID string) bool {
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	if !s.limiter.allow("ip:"+ip+"|"+docID, s.cfg.UnlockLimit) {
 		return false
 	}
 	return s.limiter.allow("doc:"+docID, s.cfg.UnlockLimit*3)
 }
 
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+// clientIP returns the address used to key the unlock rate limiter. When
+// TrustProxy is enabled, the rightmost X-Forwarded-For entry (appended by the
+// nearest reverse proxy) is used, falling back to X-Real-IP and then the
+// direct peer address. The rightmost entry is used so client-supplied leading
+// values cannot spoof the bucket; these are the headers set by Traefik, Caddy,
+// nginx, HAProxy and most cloud load balancers.
+func (s *Server) clientIP(r *http.Request) string {
+	if s.cfg.TrustProxy {
+		if ip := forwardedClientIP(r); ip != "" {
+			return ip
+		}
+	}
+	return remoteIP(r.RemoteAddr)
+}
+
+func remoteIP(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		return remoteAddr
 	}
 	return host
+}
+
+func forwardedClientIP(r *http.Request) string {
+	// Multiple X-Forwarded-For headers are equivalent to one comma-joined list.
+	// Take the rightmost non-empty entry only; if it is invalid, fall back
+	// rather than trusting a potentially spoofed value further left.
+	if vals := r.Header.Values("X-Forwarded-For"); len(vals) > 0 {
+		parts := strings.Split(strings.Join(vals, ","), ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			seg := strings.TrimSpace(parts[i])
+			if seg == "" {
+				continue
+			}
+			if ip := parseIP(seg); ip != "" {
+				return ip
+			}
+			break // rightmost value is malformed: do not trust values further left
+		}
+	}
+	if ip := parseIP(r.Header.Get("X-Real-IP")); ip != "" {
+		return ip
+	}
+	return ""
+}
+
+// parseIP accepts bare, bracketed and host:port IP values (IPv4 or IPv6).
+func parseIP(raw string) string {
+	s := strings.TrimSpace(strings.Trim(raw, `"`))
+	if s == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	s = strings.TrimPrefix(strings.TrimSuffix(s, "]"), "[")
+	if ip := net.ParseIP(s); ip != nil {
+		return ip.String()
+	}
+	return ""
 }
 
 // ── management API ─────────────────────────────────────────────────────────

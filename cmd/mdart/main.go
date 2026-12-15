@@ -102,6 +102,7 @@ func serve(args []string) {
 	baseURL := fs.String("base-url", env("MDART_BASE_URL", ""), "public base URL used in generated links")
 	cookieSecret := fs.String("cookie-secret", env("MDART_COOKIE_SECRET", ""), "HMAC secret for unlock cookies (required, >=32 chars)")
 	cookieSecure := fs.Bool("cookie-secure", envBool("MDART_COOKIE_SECURE", true), "mark unlock cookie Secure (disable for local http)")
+	trustProxy := fs.Bool("trust-proxy", envBool("MDART_TRUST_PROXY", false), "trust X-Forwarded-For / X-Real-IP client IPs from a reverse proxy")
 	maxMB := fs.Int("max-mb", 5, "max management API request body size in MiB")
 	sweepInterval := fs.Duration("sweep-interval", envDuration("MDART_SWEEP_INTERVAL", time.Hour), "background expired-document sweep interval (0 disables)")
 	_ = fs.Parse(args)
@@ -123,6 +124,7 @@ func serve(args []string) {
 		BaseURL:      *baseURL,
 		CookieSecret: []byte(*cookieSecret),
 		CookieSecure: *cookieSecure,
+		TrustProxy:   *trustProxy,
 		MaxBody:      int64(*maxMB) * 1024 * 1024,
 	})
 

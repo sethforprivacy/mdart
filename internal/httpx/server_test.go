@@ -277,3 +277,100 @@ func TestPasswordCookieExpiryInvalidationAndRateLimit(t *testing.T) {
 		t.Fatalf("4th attempt = %d, want 429", rec.Code)
 	}
 }
+
+func TestClientIP(t *testing.T) {
+	const remote = "10.0.0.2:4321"
+	cases := []struct {
+		name       string
+		trustProxy bool
+		remoteAddr string
+		xff        []string
+		xri        string
+		want       string
+	}{
+		{"direct ignores xff", false, remote, []string{"203.0.113.7"}, "198.51.100.9", "10.0.0.2"},
+		{"direct ignores x-real-ip", false, remote, nil, "198.51.100.9", "10.0.0.2"},
+		{"proxy xff", true, remote, []string{"203.0.113.7"}, "", "203.0.113.7"},
+		{"proxy xff chain uses rightmost", true, remote, []string{"8.8.8.8, 203.0.113.7"}, "", "203.0.113.7"},
+		{"proxy xff multiple headers", true, remote, []string{"8.8.8.8", "203.0.113.7"}, "", "203.0.113.7"},
+		{"proxy xff ipv4 with port", true, remote, []string{" 203.0.113.7:4567 "}, "", "203.0.113.7"},
+		{"proxy xff ipv6 bracketed", true, remote, []string{"[2001:db8::1]:1234"}, "", "2001:db8::1"},
+		{"proxy xff bare ipv6", true, remote, []string{"2001:db8::1"}, "", "2001:db8::1"},
+		{"proxy xff quoted", true, remote, []string{`"203.0.113.7"`}, "", "203.0.113.7"},
+		{"proxy x-real-ip fallback", true, remote, nil, "198.51.100.9", "198.51.100.9"},
+		{"proxy x-real-ip with port", true, remote, nil, "198.51.100.9:2222", "198.51.100.9"},
+		{"proxy malformed xff falls back remote not left", true, remote, []string{"1.1.1.1, garbage"}, "", "10.0.0.2"},
+		{"proxy malformed xff uses x-real-ip", true, remote, []string{"garbage"}, "198.51.100.9", "198.51.100.9"},
+		{"proxy malformed x-real-ip uses remote", true, remote, nil, "not-an-ip", "10.0.0.2"},
+		{"proxy no headers uses remote", true, remote, nil, "", "10.0.0.2"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", "/", nil)
+			req.RemoteAddr = tc.remoteAddr
+			for _, v := range tc.xff {
+				req.Header.Add("X-Forwarded-For", v)
+			}
+			if tc.xri != "" {
+				req.Header.Set("X-Real-IP", tc.xri)
+			}
+			srv := New(nil, Config{TrustProxy: tc.trustProxy})
+			if got := srv.clientIP(req); got != tc.want {
+				t.Errorf("clientIP = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUnlockRateLimitUsesForwardedIPBehindProxy(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	srv := New(st, Config{
+		APIToken:     testToken,
+		BaseURL:      "https://md.example.com",
+		CookieSecret: []byte(testSecret),
+		CookieSecure: true,
+		TrustProxy:   true,
+		UnlockLimit:  2,
+		UnlockWindow: time.Minute,
+		Now:          func() time.Time { return now },
+	})
+	h := srv.Handler()
+	auth := "Bearer " + testToken
+
+	w := apiReq(h, "POST", "/api/v1/docs", auth, `{"title":"Secret","markdown":"Top secret","password":"pw1"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create = %d: %s", w.Code, w.Body.String())
+	}
+	var doc docFull
+	_ = json.Unmarshal(w.Body.Bytes(), &doc)
+
+	unlock := func(xff, pw string) int {
+		form := url.Values{"password": {pw}}.Encode()
+		req := httptest.NewRequest("POST", "/p/"+doc.ID+"/unlock", bytes.NewBufferString(form))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.RemoteAddr = "10.89.0.5:5555" // same reverse-proxy peer for every client
+		req.Header.Set("X-Forwarded-For", xff)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// Two failed attempts from client A hit UnlockLimit; its next attempt is 429.
+	for i := 0; i < 2; i++ {
+		if code := unlock("203.0.113.10", "wrong"); code != http.StatusUnauthorized {
+			t.Fatalf("client A attempt %d = %d, want 401", i+1, code)
+		}
+	}
+	if code := unlock("203.0.113.10", "wrong"); code != http.StatusTooManyRequests {
+		t.Fatalf("client A limited attempt = %d, want 429", code)
+	}
+	// A different client behind the same proxy must have its own bucket.
+	if code := unlock("203.0.113.11", "wrong"); code != http.StatusUnauthorized {
+		t.Fatalf("client B behind same proxy = %d, want 401", code)
+	}
+}
