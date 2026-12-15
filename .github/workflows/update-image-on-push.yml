@@ -56,13 +56,13 @@ jobs:
       - name: Prepare platform matrix for arm64
         if: runner.arch == 'ARM64'
         run: |
-          echo "PLATFORM=linux/arm64" >> $GITHUB_ENV
-          echo "DIGEST_NAME=arm64" >> $GITHUB_ENV
+          echo "PLATFORM=linux/arm64" >> "$GITHUB_ENV"
+          echo "DIGEST_NAME=arm64" >> "$GITHUB_ENV"
       - name: Prepare platform matrix for amd64
         if: runner.arch == 'X64'
         run: |
-          echo "PLATFORM=linux/amd64" >> $GITHUB_ENV
-          echo "DIGEST_NAME=amd64" >> $GITHUB_ENV
+          echo "PLATFORM=linux/amd64" >> "$GITHUB_ENV"
+          echo "DIGEST_NAME=amd64" >> "$GITHUB_ENV"
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -206,8 +206,12 @@ jobs:
       - name: Create manifest list and push
         working-directory: ${{ runner.temp }}/digests
         run: |
-          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf '${{ env.GHCR_REPO }}@sha256:%s ' *)
+          mapfile -t tag_args < <(jq -r '.tags[] | "-t", .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          refs=()
+          for digest in *; do
+            refs+=("${GHCR_REPO}@sha256:${digest}")
+          done
+          docker buildx imagetools create "${tag_args[@]}" "${refs[@]}"
 
       - name: Inspect image
         run: |

@@ -50,13 +50,13 @@ jobs:
       - name: Prepare platform matrix for arm64
         if: runner.arch == 'ARM64'
         run: |
-          echo "PLATFORM=linux/arm64" >> $GITHUB_ENV
-          echo "DIGEST_NAME=arm64" >> $GITHUB_ENV
+          echo "PLATFORM=linux/arm64" >> "$GITHUB_ENV"
+          echo "DIGEST_NAME=arm64" >> "$GITHUB_ENV"
       - name: Prepare platform matrix for amd64
         if: runner.arch == 'X64'
         run: |
-          echo "PLATFORM=linux/amd64" >> $GITHUB_ENV
-          echo "DIGEST_NAME=amd64" >> $GITHUB_ENV
+          echo "PLATFORM=linux/amd64" >> "$GITHUB_ENV"
+          echo "DIGEST_NAME=amd64" >> "$GITHUB_ENV"
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Checkout repository
