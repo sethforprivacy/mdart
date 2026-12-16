@@ -52,3 +52,21 @@ func TestHeadingTitleHelpers(t *testing.T) {
 		t.Fatalf("ExtractTitle on H2 = %q, want empty", got)
 	}
 }
+
+func TestHeadingEdgeCases(t *testing.T) {
+	if got := ExtractTitle(""); got != "" {
+		t.Errorf("empty ExtractTitle = %q", got)
+	}
+	if got := ExtractTitle("\ufeff# BOM Title\n\nBody"); got != "BOM Title" {
+		t.Errorf("BOM ExtractTitle = %q", got)
+	}
+	if got := ExtractTitle("#\tTab Title ###\n\nBody"); got != "Tab Title" {
+		t.Errorf("tab/trailing hashes ExtractTitle = %q", got)
+	}
+	if got := StripMatchingLeadingH1("# A\n\nBody", "  a  "); got != "Body" {
+		t.Errorf("case/space StripMatchingLeadingH1 = %q", got)
+	}
+	if got := StripMatchingLeadingH1("plain", ""); got != "plain" {
+		t.Errorf("empty title changed source: %q", got)
+	}
+}

@@ -126,6 +126,7 @@ func serve(args []string) {
 		CookieSecure: *cookieSecure,
 		TrustProxy:   *trustProxy,
 		MaxBody:      int64(*maxMB) * 1024 * 1024,
+		Version:      version,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

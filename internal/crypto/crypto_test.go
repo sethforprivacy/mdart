@@ -59,3 +59,15 @@ func TestPasswordAndHMAC(t *testing.T) {
 		t.Fatal("Fingerprint collision on distinct inputs")
 	}
 }
+
+func TestMalformedPasswordAndSignatures(t *testing.T) {
+	if VerifyPassword("not-base64:also-bad", "pw") {
+		t.Error("VerifyPassword accepted malformed base64")
+	}
+	if VerifyPassword("c2FsdA==:", "pw") {
+		t.Error("VerifyPassword accepted malformed hash")
+	}
+	if Verify([]byte("secret"), "msg", "%%%") {
+		t.Error("Verify accepted malformed base64 signature")
+	}
+}

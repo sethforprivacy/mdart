@@ -20,12 +20,17 @@ const (
 
 func newTestServer(t *testing.T, nowFn func() time.Time) (*Server, http.Handler) {
 	t.Helper()
+	return newTestServerWithConfig(t, nowFn, nil)
+}
+
+func newTestServerWithConfig(t *testing.T, nowFn func() time.Time, mutate func(*Config)) (*Server, http.Handler) {
+	t.Helper()
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	srv := New(st, Config{
+	cfg := Config{
 		APIToken:     testToken,
 		BaseURL:      "https://md.example.com",
 		CookieSecret: []byte(testSecret),
@@ -33,8 +38,13 @@ func newTestServer(t *testing.T, nowFn func() time.Time) (*Server, http.Handler)
 		MaxBody:      1024,
 		UnlockLimit:  3,
 		UnlockWindow: time.Minute,
+		Version:      "1.0.0-test",
 		Now:          nowFn,
-	})
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	srv := New(st, cfg)
 	return srv, srv.Handler()
 }
 

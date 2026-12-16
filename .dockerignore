@@ -9,6 +9,7 @@ LICENSE
 docker-compose.yaml
 .env.example
 skills/
+scripts/
 
 # Local state — never bake into the image
 data/

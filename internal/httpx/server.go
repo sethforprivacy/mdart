@@ -44,14 +44,16 @@ type Config struct {
 	TrustProxy   bool          // trust X-Forwarded-For / X-Real-IP from a reverse proxy
 	UnlockLimit  int           // max unlock attempts per window per (ip, doc); default 10
 	UnlockWindow time.Duration // rate-limit window; default 5m
+	Version      string        // reported to MCP clients; defaults to "dev"
 	Now          func() time.Time
 }
 
 type Server struct {
-	store    *store.Store
-	cfg      Config
-	argonSem chan struct{}
-	limiter  *rateLimiter
+	store      *store.Store
+	cfg        Config
+	argonSem   chan struct{}
+	limiter    *rateLimiter
+	mcpHandler http.Handler
 }
 
 func New(st *store.Store, cfg Config) *Server {
@@ -64,12 +66,14 @@ func New(st *store.Store, cfg Config) *Server {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Server{
+	srv := &Server{
 		store:    st,
 		cfg:      cfg,
 		argonSem: make(chan struct{}, argonConcurrency),
 		limiter:  newRateLimiter(cfg.UnlockWindow, cfg.Now),
 	}
+	srv.mcpHandler = srv.newMCPHandler()
+	return srv
 }
 
 func (s *Server) now() time.Time { return s.cfg.Now() }
@@ -94,6 +98,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/docs/{id}", s.delete)
 	mux.HandleFunc("POST /api/v1/docs/{id}/rotate", s.rotate)
 	mux.HandleFunc("POST /api/v1/cleanup", s.cleanup)
+
+	// MCP server (bearer token), same management surface for agents.
+	mux.Handle("/mcp", s.mcpHandler)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
@@ -441,14 +448,10 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	if !s.auth(w, r) {
 		return
 	}
-	docs, err := s.store.List()
+	out, err := s.listDocs()
 	if err != nil {
-		jsonErr(w, http.StatusInternalServerError, "list failed")
+		writeAPIError(w, err)
 		return
-	}
-	out := make([]docMeta, 0, len(docs))
-	for _, d := range docs {
-		out = append(out, metaOf(d, s.cfg.BaseURL))
 	}
 	jsonOut(w, http.StatusOK, out)
 }
@@ -462,54 +465,9 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, code, err.Error())
 		return
 	}
-	if strings.TrimSpace(req.Markdown) == "" {
-		jsonErr(w, http.StatusBadRequest, "markdown is required")
-		return
-	}
-	if len(req.Title) > maxTitleLen {
-		jsonErr(w, http.StatusBadRequest, "title is too long")
-		return
-	}
-	now := s.now()
-	exp, err := parseTTL(req.TTL, now)
+	d, err := s.createDoc(req)
 	if err != nil {
-		jsonErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	expUnix := int64(0)
-	if !exp.IsZero() {
-		expUnix = exp.Unix()
-	}
-	id := crypto.NormalizeID(req.ID)
-	if id == "" {
-		if id, err = crypto.NewID(); err != nil {
-			jsonErr(w, http.StatusInternalServerError, "id generation failed")
-			return
-		}
-	} else {
-		if !crypto.ValidID(id) {
-			jsonErr(w, http.StatusBadRequest, "invalid id (use 1-64 chars: a-z, 0-9, -, _)")
-			return
-		}
-		if _, err := s.store.Get(id); err == nil {
-			jsonErr(w, http.StatusConflict, "id already exists")
-			return
-		}
-	}
-	d := store.Doc{
-		ID: id, Title: req.Title, Markdown: req.Markdown,
-		CreatedAt: now.Unix(), UpdatedAt: now.Unix(), ExpiresAt: expUnix,
-	}
-	if req.Password != "" {
-		h, err := crypto.HashPassword(req.Password)
-		if err != nil {
-			jsonErr(w, http.StatusBadRequest, "invalid password")
-			return
-		}
-		d.PasswordHash = h
-	}
-	if err := s.store.Create(d); err != nil {
-		jsonErr(w, http.StatusInternalServerError, "create failed")
+		writeAPIError(w, err)
 		return
 	}
 	jsonOut(w, http.StatusCreated, docFull{metaOf(d, s.cfg.BaseURL), d.Markdown})
@@ -519,14 +477,9 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 	if !s.auth(w, r) {
 		return
 	}
-	id := crypto.NormalizeID(r.PathValue("id"))
-	if !crypto.ValidID(id) {
-		jsonErr(w, http.StatusNotFound, "document not found")
-		return
-	}
-	d, err := s.store.Get(id)
+	d, err := s.getDoc(r.PathValue("id"))
 	if err != nil {
-		jsonErr(w, http.StatusNotFound, "document not found")
+		writeAPIError(w, err)
 		return
 	}
 	jsonOut(w, http.StatusOK, docFull{metaOf(d, s.cfg.BaseURL), d.Markdown})
@@ -536,78 +489,14 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request) {
 	if !s.auth(w, r) {
 		return
 	}
-	id := crypto.NormalizeID(r.PathValue("id"))
-	if !crypto.ValidID(id) {
-		jsonErr(w, http.StatusNotFound, "document not found")
-		return
-	}
-	d, err := s.store.Get(id)
-	if err != nil {
-		jsonErr(w, http.StatusNotFound, "document not found")
-		return
-	}
 	var req updateReq
 	if code, err := s.readJSON(w, r, &req); err != nil {
 		jsonErr(w, code, err.Error())
 		return
 	}
-	title, markdown := d.Title, d.Markdown
-	expires := d.ExpiresAt
-	if req.Title != nil {
-		if len(*req.Title) > maxTitleLen {
-			jsonErr(w, http.StatusBadRequest, "title is too long")
-			return
-		}
-		title = *req.Title
-	}
-	if req.Markdown != nil {
-		if strings.TrimSpace(*req.Markdown) == "" {
-			jsonErr(w, http.StatusBadRequest, "markdown is required")
-			return
-		}
-		markdown = *req.Markdown
-	}
-	if req.TTL != nil {
-		exp, err := parseTTL(*req.TTL, s.now())
-		if err != nil {
-			jsonErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		expires = 0
-		if !exp.IsZero() {
-			expires = exp.Unix()
-		}
-	}
-	// Hash password before writing so validation failures never leave a partial update.
-	var newHash string
-	if req.Password != nil && *req.Password != "" {
-		h, err := crypto.HashPassword(*req.Password)
-		if err != nil {
-			jsonErr(w, http.StatusBadRequest, "invalid password")
-			return
-		}
-		newHash = h
-	}
-	if err := s.store.Update(id, title, markdown, expires); err != nil {
-		jsonErr(w, http.StatusInternalServerError, "update failed")
-		return
-	}
-	if req.Password != nil {
-		if *req.Password == "" {
-			if err := s.store.ClearPassword(id); err != nil {
-				jsonErr(w, http.StatusInternalServerError, "update failed")
-				return
-			}
-		} else {
-			if err := s.store.SetPassword(id, newHash); err != nil {
-				jsonErr(w, http.StatusInternalServerError, "update failed")
-				return
-			}
-		}
-	}
-	d, err = s.store.Get(id)
+	d, err := s.updateDoc(r.PathValue("id"), req)
 	if err != nil {
-		jsonErr(w, http.StatusInternalServerError, "update failed")
+		writeAPIError(w, err)
 		return
 	}
 	jsonOut(w, http.StatusOK, docFull{metaOf(d, s.cfg.BaseURL), d.Markdown})
@@ -617,13 +506,8 @@ func (s *Server) delete(w http.ResponseWriter, r *http.Request) {
 	if !s.auth(w, r) {
 		return
 	}
-	id := crypto.NormalizeID(r.PathValue("id"))
-	if !crypto.ValidID(id) {
-		jsonErr(w, http.StatusNotFound, "document not found")
-		return
-	}
-	if err := s.store.Delete(id); err != nil {
-		jsonErr(w, http.StatusNotFound, "document not found")
+	if err := s.deleteDoc(r.PathValue("id")); err != nil {
+		writeAPIError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -633,27 +517,9 @@ func (s *Server) rotate(w http.ResponseWriter, r *http.Request) {
 	if !s.auth(w, r) {
 		return
 	}
-	oldID := crypto.NormalizeID(r.PathValue("id"))
-	if !crypto.ValidID(oldID) {
-		jsonErr(w, http.StatusNotFound, "document not found")
-		return
-	}
-	if _, err := s.store.Get(oldID); err != nil {
-		jsonErr(w, http.StatusNotFound, "document not found")
-		return
-	}
-	newID, err := crypto.NewID()
+	d, err := s.rotateDoc(r.PathValue("id"))
 	if err != nil {
-		jsonErr(w, http.StatusInternalServerError, "id generation failed")
-		return
-	}
-	if err := s.store.Rotate(oldID, newID); err != nil {
-		jsonErr(w, http.StatusInternalServerError, "rotate failed")
-		return
-	}
-	d, err := s.store.Get(newID)
-	if err != nil {
-		jsonErr(w, http.StatusInternalServerError, "rotate failed")
+		writeAPIError(w, err)
 		return
 	}
 	jsonOut(w, http.StatusOK, docFull{metaOf(d, s.cfg.BaseURL), d.Markdown})
@@ -668,23 +534,10 @@ func (s *Server) cleanup(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, code, err.Error())
 		return
 	}
-	now := s.now()
-	var deleted int64
-	if req.Expired {
-		n, err := s.store.DeleteExpired(now)
-		if err != nil {
-			jsonErr(w, http.StatusInternalServerError, "cleanup failed")
-			return
-		}
-		deleted += n
-	}
-	if req.OlderThanDays > 0 {
-		n, err := s.store.DeleteOlderThan(now.AddDate(0, 0, -req.OlderThanDays))
-		if err != nil {
-			jsonErr(w, http.StatusInternalServerError, "cleanup failed")
-			return
-		}
-		deleted += n
+	deleted, err := s.cleanupDocs(req)
+	if err != nil {
+		writeAPIError(w, err)
+		return
 	}
 	jsonOut(w, http.StatusOK, map[string]any{"deleted": deleted})
 }

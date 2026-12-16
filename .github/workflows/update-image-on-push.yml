@@ -23,7 +23,7 @@ env:
 
 jobs:
   test:
-    name: "Run go vet & tests"
+    name: "Run go vet, tests & coverage"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -31,11 +31,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run go vet and go test
+      - name: Run go vet, tests & coverage gate
         run: |
           docker run --rm -v "$PWD:/src" -w /src \
             golang:1.27-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 \
-            sh -c 'CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -v ./...'
+            sh scripts/ci-test.sh
 
   build:
     name: "Build container for multiple architectures and push by digest"
