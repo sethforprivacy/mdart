@@ -186,7 +186,7 @@ func TestMCPDocumentLifecycle(t *testing.T) {
 	}
 
 	// List returns metadata only.
-	listed := decodeTool[[]mcpDoc](t, callTool(t, cs, "list_documents", nil))
+	listed := decodeTool[listOutput](t, callTool(t, cs, "list_documents", nil)).Documents
 	if len(listed) != 1 || listed[0].ID != doc.ID || listed[0].Markdown != "" {
 		t.Errorf("unexpected list: %+v", listed)
 	}
@@ -283,7 +283,7 @@ func TestMCPDocumentLifecycle(t *testing.T) {
 	if cleanup.Deleted != 2 {
 		t.Errorf("cleanup deleted = %d, want 2", cleanup.Deleted)
 	}
-	listed = decodeTool[[]mcpDoc](t, callTool(t, cs, "list_documents", nil))
+	listed = decodeTool[listOutput](t, callTool(t, cs, "list_documents", nil)).Documents
 	if len(listed) != 0 {
 		t.Errorf("list after cleanup = %+v, want empty", listed)
 	}
@@ -379,6 +379,19 @@ func TestMCPInitializeAnnotationsAndSchemas(t *testing.T) {
 		if schema["type"] != "object" || schema["additionalProperties"] != false {
 			t.Errorf("%s: unexpected schema: %s", tool.Name, raw)
 		}
+		outRaw, err := json.Marshal(tool.OutputSchema)
+		if err != nil {
+			t.Errorf("%s: marshal output schema: %v", tool.Name, err)
+			continue
+		}
+		var outSchema map[string]any
+		if err := json.Unmarshal(outRaw, &outSchema); err != nil {
+			t.Errorf("%s: unmarshal output schema: %v", tool.Name, err)
+			continue
+		}
+		if outSchema["type"] != "object" {
+			t.Errorf("%s: output schema type = %v, want object (%s)", tool.Name, outSchema["type"], outRaw)
+		}
 		required, _ := schema["required"].([]any)
 		switch tool.Name {
 		case "publish_document":
@@ -406,6 +419,9 @@ func TestMCPNoTokenAndTransportErrors(t *testing.T) {
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "no API token configured") {
 		t.Errorf("MCP with no configured token = %d %q", w.Code, w.Body.String())
+	}
+	if w.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("MCP Cache-Control = %q, want no-store", w.Header().Get("Cache-Control"))
 	}
 
 	_, h = newTestServer(t, time.Now)
@@ -492,7 +508,7 @@ func TestMCPAllToolEdgeCases(t *testing.T) {
 	// List is newest-first.
 	now = now.Add(time.Minute)
 	second := decodeTool[mcpDoc](t, callTool(t, cs, "publish_document", map[string]any{"markdown": "# Second"}))
-	listed := decodeTool[[]mcpDoc](t, callTool(t, cs, "list_documents", nil))
+	listed := decodeTool[listOutput](t, callTool(t, cs, "list_documents", nil)).Documents
 	if len(listed) != 2 || listed[0].ID != second.ID || listed[1].ID != pub.ID {
 		t.Errorf("list ordering = %+v", listed)
 	}
@@ -592,6 +608,9 @@ func TestMCPAllToolEdgeCases(t *testing.T) {
 	if res := callTool(t, cs, "cleanup_documents", map[string]any{"older_than_days": -1}); !res.IsError {
 		t.Error("cleanup negative older_than_days should fail")
 	}
+	if res := callTool(t, cs, "cleanup_documents", map[string]any{"expired": true, "older_than_days": -5}); !res.IsError {
+		t.Error("cleanup expired=true with negative older_than_days should fail")
+	}
 	if res := callTool(t, cs, "cleanup_documents", map[string]any{"bogus": true}); !res.IsError {
 		t.Error("cleanup unknown argument should fail")
 	}
@@ -614,7 +633,7 @@ func TestMCPAllToolEdgeCases(t *testing.T) {
 	if cleaned.Deleted != 1 {
 		t.Errorf("cleanup combined deleted = %d, want 1 (expired=%s)", cleaned.Deleted, expired.ID)
 	}
-	list := decodeTool[[]mcpDoc](t, callTool(t, cs, "list_documents", nil))
+	list := decodeTool[listOutput](t, callTool(t, cs, "list_documents", nil)).Documents
 	if len(list) != 1 || list[0].ID != recent.ID {
 		t.Errorf("final list = %+v, want only %s", list, recent.ID)
 	}

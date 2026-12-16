@@ -76,6 +76,10 @@ type publishInput struct {
 
 type listInput struct{}
 
+type listOutput struct {
+	Documents []mcpDoc `json:"documents"`
+}
+
 type getInput struct {
 	ID             string `json:"id" jsonschema:"Document id or full /p/<id> URL"`
 	IncludeContent bool   `json:"include_content,omitempty" jsonschema:"Include the Markdown source in the result"`
@@ -241,6 +245,7 @@ func (s *Server) newMCPHandler() http.Handler {
 		AllowMissingExpiration: true,
 	})(handler)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		protected.ServeHTTP(&bearerChallengeWriter{ResponseWriter: w}, r)
 	})
 }
@@ -286,16 +291,16 @@ func (s *Server) mcpPublish(_ context.Context, _ *mcp.CallToolRequest, in publis
 	return nil, s.mcpDocOf(d, false), nil
 }
 
-func (s *Server) mcpList(_ context.Context, _ *mcp.CallToolRequest, _ listInput) (*mcp.CallToolResult, []mcpDoc, error) {
+func (s *Server) mcpList(_ context.Context, _ *mcp.CallToolRequest, _ listInput) (*mcp.CallToolResult, listOutput, error) {
 	metas, err := s.listDocs()
 	if err != nil {
-		return nil, nil, err
+		return nil, listOutput{}, err
 	}
 	out := make([]mcpDoc, 0, len(metas))
 	for _, m := range metas {
 		out = append(out, mcpDocFromMeta(m, ""))
 	}
-	return nil, out, nil
+	return nil, listOutput{Documents: out}, nil
 }
 
 func (s *Server) mcpGet(_ context.Context, _ *mcp.CallToolRequest, in getInput) (*mcp.CallToolResult, mcpDoc, error) {
@@ -348,6 +353,9 @@ func (s *Server) mcpDelete(_ context.Context, _ *mcp.CallToolRequest, in idInput
 }
 
 func (s *Server) mcpCleanup(_ context.Context, _ *mcp.CallToolRequest, in cleanupInput) (*mcp.CallToolResult, cleanupOutput, error) {
+	if in.OlderThanDays < 0 {
+		return nil, cleanupOutput{}, apiError(http.StatusBadRequest, "older_than_days must be positive")
+	}
 	if !in.Expired && in.OlderThanDays <= 0 {
 		return nil, cleanupOutput{}, apiError(http.StatusBadRequest, "pass expired: true or older_than_days > 0")
 	}

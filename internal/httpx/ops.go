@@ -240,6 +240,9 @@ func (s *Server) rotateDoc(rawID string) (store.Doc, error) {
 
 // cleanupDocs deletes expired and/or old documents.
 func (s *Server) cleanupDocs(req cleanupReq) (int64, error) {
+	if req.OlderThanDays < 0 {
+		return 0, apiError(http.StatusBadRequest, "olderThanDays must be positive")
+	}
 	now := s.now()
 	var deleted int64
 	if req.Expired {
