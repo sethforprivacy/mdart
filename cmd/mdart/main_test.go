@@ -87,3 +87,29 @@ func TestResolveVersion(t *testing.T) {
 		t.Fatalf("resolveVersion(dev) = %q", got)
 	}
 }
+
+func TestOIDCAudiences(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		baseURL string
+		want    []string
+	}{
+		{"default", "", "https://md.example.com/", []string{"https://md.example.com/mcp"}},
+		{"explicit list", " a , b ", "https://md.example.com", []string{"a", "b"}},
+		{"separators only", " , ", "https://md.example.com", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := oidcAudiences(tc.raw, tc.baseURL)
+			if len(got) != len(tc.want) {
+				t.Fatalf("oidcAudiences(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("oidcAudiences(%q) = %v, want %v", tc.raw, got, tc.want)
+				}
+			}
+		})
+	}
+}

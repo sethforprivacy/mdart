@@ -26,6 +26,9 @@ services:
       MDART_BASE_URL: "https://${MDART_HOST}"
       MDART_COOKIE_SECRET: "${MDART_COOKIE_SECRET}"
       MDART_COOKIE_SECURE: "true"
+      # Optional OIDC sign-in for /mcp.
+      MDART_OIDC_ISSUER: "${MDART_OIDC_ISSUER:-}"
+      MDART_OIDC_AUDIENCE: "${MDART_OIDC_AUDIENCE:-}"
       # Behind a reverse proxy, use the client IP from X-Forwarded-For/X-Real-IP
       # for unlock rate limiting. Set to "false" if clients reach mdart directly.
       MDART_TRUST_PROXY: "${MDART_TRUST_PROXY:-true}"

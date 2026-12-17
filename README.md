@@ -70,6 +70,35 @@ agents can publish and manage documents without installing a client binary on
 the host. It uses the same `Authorization: Bearer` token as the management API
 (`MDART_API_TOKEN`). Make sure your HTTPS reverse proxy forwards `/mcp`.
 
+### OIDC sign-in (optional)
+
+Set `MDART_OIDC_ISSUER` to an OIDC issuer URL and `/mcp` also accepts JWT access
+tokens from that provider, so browser-based MCP clients can sign in instead of
+pasting `MDART_API_TOKEN`. The static token keeps working. `MDART_OIDC_AUDIENCE`
+is a comma-separated list of accepted `aud` values; it defaults to
+`<MDART_BASE_URL>/mcp`, which is also the resource advertised in the metadata.
+
+mdart serves `/.well-known/oauth-protected-resource/mcp` (and the bare prefix),
+names the issuer, and verifies tokens with the issuer's JWKS: signature, `iss`,
+`aud`, `exp`, and a non-empty `sub`. Tokens must be RFC 9068 access tokens
+(`typ: at+jwt`); an ID token is rejected, so the client-id fallback below only
+works with IdPs that mint access tokens. Every valid token has full management
+access — there is no per-user ownership yet.
+
+With `MDART_OIDC_ISSUER` set the static token is optional: leave it unset and
+`/mcp` is JWT-only, while the REST API and CLI (which need the static token)
+answer that no API token is configured. The issuer must be reachable at startup
+— mdart exits if discovery fails, so an IdP outage also stops document reads
+until it recovers.
+
+Pocket ID: enable **APIs** and **Client ID metadata documents**, add an API whose
+resource URI is `https://md.example.com/mcp`, allow the clients' metadata URLs,
+and grant them access to that API. Other IdPs work if they can put a resource
+URI in `aud`; if they only emit the client id, list it in `MDART_OIDC_AUDIENCE`.
+
+Forward `/.well-known/oauth-protected-resource*` through the reverse proxy, or
+clients cannot discover the issuer.
+
 ### Open-source harnesses
 
 These examples assume `MDART_API_TOKEN` is available in the harness's
