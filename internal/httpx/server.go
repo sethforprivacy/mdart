@@ -16,6 +16,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/oauthex"
+
 	"github.com/sethforprivacy/mdart/internal/crypto"
 	"github.com/sethforprivacy/mdart/internal/page"
 	"github.com/sethforprivacy/mdart/internal/render"
@@ -46,6 +49,7 @@ type Config struct {
 	UnlockLimit  int           // max unlock attempts per window per (ip, doc); default 10
 	UnlockWindow time.Duration // rate-limit window; default 5m
 	Version      string        // build version, reported to MCP clients
+	OIDC         *OIDCVerifier // optional JWT verifier for /mcp
 	Now          func() time.Time
 }
 
@@ -101,6 +105,17 @@ func (s *Server) Handler() http.Handler {
 
 	// Public reader.
 	mux.HandleFunc("GET /healthz", s.healthz)
+	if s.cfg.OIDC != nil {
+		md := auth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
+			Resource:               strings.TrimRight(s.cfg.BaseURL, "/") + "/mcp",
+			AuthorizationServers:   []string{s.cfg.OIDC.issuer},
+			BearerMethodsSupported: []string{"header"},
+			ResourceName:           "mdart",
+		})
+		// Clients that do not append the endpoint path look the metadata up at the bare prefix.
+		mux.Handle("GET /.well-known/oauth-protected-resource/mcp", md)
+		mux.Handle("GET /.well-known/oauth-protected-resource", md)
+	}
 	mux.HandleFunc("GET /readyz", s.readyz)
 	mux.HandleFunc("GET /metrics", s.metricsHandler)
 	mux.HandleFunc("GET /robots.txt", s.robots)

@@ -132,10 +132,15 @@ func serve(args []string) {
 	trustProxy := fs.Bool("trust-proxy", envBool("MDART_TRUST_PROXY", false), "trust X-Forwarded-For / X-Real-IP client IPs from a reverse proxy")
 	maxMB := fs.Int("max-mb", 5, "max management API request body size in MiB")
 	sweepInterval := fs.Duration("sweep-interval", envDuration("MDART_SWEEP_INTERVAL", time.Hour), "background expired-document sweep interval (0 disables)")
+	oidcIssuer := fs.String("oidc-issuer", env("MDART_OIDC_ISSUER", ""), "OIDC issuer URL; enables JWT access tokens on /mcp")
+	oidcAudience := fs.String("oidc-audience", env("MDART_OIDC_AUDIENCE", ""), "comma-separated accepted token audiences (default: <base-url>/mcp)")
 	_ = fs.Parse(args)
 
-	if len(*apiToken) < minSecretLen {
-		fail(fmt.Sprintf("serve: MDART_API_TOKEN must be at least %d characters (generate with: openssl rand -hex 32)", minSecretLen))
+	// With OIDC the static token is optional; without it /mcp is JWT-only and
+	// the REST API/CLI answer "no API token configured". A static token that is
+	// set must always meet the minimum length.
+	if err := validateTokenConfig(*apiToken, *oidcIssuer); err != nil {
+		fail("serve: " + err.Error())
 	}
 	if len(*cookieSecret) < minSecretLen {
 		fail(fmt.Sprintf("serve: MDART_COOKIE_SECRET must be at least %d characters (generate with: openssl rand -hex 32)", minSecretLen))
@@ -149,10 +154,26 @@ func serve(args []string) {
 	}
 	defer st.Close()
 
+	var oidcVerifier *httpx.OIDCVerifier
+	oidcDesc := ""
+	if strings.TrimSpace(*oidcIssuer) != "" {
+		auds := oidcAudiences(*oidcAudience, *baseURL)
+		if len(auds) == 0 {
+			fail("serve: MDART_OIDC_AUDIENCE lists no values")
+		}
+		verifier, err := httpx.NewOIDCVerifier(context.Background(), *oidcIssuer, auds)
+		if err != nil {
+			fail(err)
+		}
+		oidcVerifier = verifier
+		oidcDesc = " oidc=" + *oidcIssuer
+	}
+
 	srv := httpx.New(st, httpx.Config{
 		APIToken:     *apiToken,
 		BaseURL:      *baseURL,
 		Version:      version,
+		OIDC:         oidcVerifier,
 		CookieSecret: []byte(*cookieSecret),
 		CookieSecure: *cookieSecure,
 		TrustProxy:   *trustProxy,
@@ -182,7 +203,7 @@ func serve(args []string) {
 		if strings.EqualFold(strings.TrimSpace(*dbBackend), "postgres") {
 			backend = "postgres"
 		}
-		fmt.Fprintf(os.Stderr, "mdart %s listening on %s (store=%s)\n", version, *addr, backend)
+		fmt.Fprintf(os.Stderr, "mdart %s listening on %s (store=%s%s)\n", version, *addr, backend, oidcDesc)
 		errCh <- server.ListenAndServe()
 	}()
 
@@ -804,6 +825,30 @@ func unmarshal(data []byte, v any) {
 	if err := json.Unmarshal(data, v); err != nil {
 		fail(fmt.Sprintf("bad response: %v", err))
 	}
+}
+
+func validateTokenConfig(apiToken, oidcIssuer string) error {
+	hasOIDC := strings.TrimSpace(oidcIssuer) != ""
+	if apiToken == "" && !hasOIDC {
+		return fmt.Errorf("MDART_API_TOKEN must be at least %d characters (generate with: openssl rand -hex 32)", minSecretLen)
+	}
+	if apiToken != "" && len(apiToken) < minSecretLen {
+		return fmt.Errorf("MDART_API_TOKEN must be at least %d characters (generate with: openssl rand -hex 32)", minSecretLen)
+	}
+	return nil
+}
+
+func oidcAudiences(raw, baseURL string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return []string{strings.TrimRight(baseURL, "/") + "/mcp"}
+	}
+	var out []string
+	for _, a := range strings.Split(raw, ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func env(k, def string) string {

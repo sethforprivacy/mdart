@@ -291,9 +291,12 @@ func (s *Server) newMCPHandler() http.Handler {
 		opts.MaxRequestBodyBytes = s.cfg.MaxBody
 	}
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, opts)
-	protected := auth.RequireBearerToken(s.verifyMCPToken, &auth.RequireBearerTokenOptions{
-		AllowMissingExpiration: true,
-	})(handler)
+	authOpts := &auth.RequireBearerTokenOptions{AllowMissingExpiration: true}
+	if s.cfg.OIDC != nil {
+		// A 401 teaches MCP clients which issuer to sign in with.
+		authOpts.ResourceMetadataURL = strings.TrimRight(s.cfg.BaseURL, "/") + "/.well-known/oauth-protected-resource/mcp"
+	}
+	protected := auth.RequireBearerToken(s.verifyMCPToken, authOpts)(handler)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		protected.ServeHTTP(&bearerChallengeWriter{ResponseWriter: w}, r)
@@ -316,14 +319,22 @@ func (w *bearerChallengeWriter) WriteHeader(code int) {
 
 func (w *bearerChallengeWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-func (s *Server) verifyMCPToken(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
+func (s *Server) verifyMCPToken(ctx context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
+	// The static token is checked first so existing clients never touch the network.
+	if s.cfg.APIToken != "" && crypto.EqualSecret(token, s.cfg.APIToken) {
+		return &auth.TokenInfo{UserID: "mdart-api-token"}, nil
+	}
+	if s.cfg.OIDC != nil {
+		sub, err := s.cfg.OIDC.verify(ctx, token)
+		if err != nil {
+			return nil, auth.ErrInvalidToken
+		}
+		return &auth.TokenInfo{UserID: sub}, nil
+	}
 	if s.cfg.APIToken == "" {
 		return nil, errors.New("server has no API token configured")
 	}
-	if !crypto.EqualSecret(token, s.cfg.APIToken) {
-		return nil, auth.ErrInvalidToken
-	}
-	return &auth.TokenInfo{UserID: "mdart-api-token"}, nil
+	return nil, auth.ErrInvalidToken
 }
 
 func (s *Server) mcpPublish(_ context.Context, _ *mcp.CallToolRequest, in publishInput) (*mcp.CallToolResult, mcpDoc, error) {
