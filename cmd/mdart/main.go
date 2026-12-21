@@ -21,6 +21,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -56,7 +57,10 @@ Usage:
   mdart health     check a running server's /healthz endpoint (-ready: /readyz)
   mdart publish    publish a markdown file (or '-' for stdin) -> unguessable URL
   mdart list       list published documents
-  mdart get <id>   show a document (metadata, --content for markdown)
+  mdart get <id>   show a document (metadata, --content for markdown, --version N)
+  mdart versions <id>  list a document's immutable versions
+  mdart restore <id> <version>  restore an old version as a new head version
+  mdart export     export a document as markdown or text
   mdart update     update a document's content/metadata
   mdart delete     delete a document
   mdart password   set or clear a document's password gate
@@ -86,6 +90,12 @@ func main() {
 		list(rest)
 	case "get":
 		get(rest)
+	case "versions":
+		versions(rest)
+	case "restore":
+		restore(rest)
+	case "export":
+		exportDoc(rest)
 	case "update":
 		update(rest)
 	case "delete":
@@ -324,9 +334,13 @@ func list(args []string) {
 func get(args []string) {
 	fs := flag.NewFlagSet("get", flag.ExitOnError)
 	content := fs.Bool("content", false, "include the markdown source")
+	version := fs.Int64("version", 0, "read a historical version instead of the head (use with --content)")
 	_ = fs.Parse(args)
 	if fs.NArg() < 1 {
-		fail("usage: mdart get [--content] <id|url>")
+		fail("usage: mdart get [--content] [--version N] <id|url>")
+	}
+	if *version < 0 {
+		fail("version must be positive")
 	}
 	id := extractID(fs.Arg(0))
 	data, code, err := call("GET", "/api/v1/docs/"+url.PathEscape(id), nil)
@@ -336,16 +350,108 @@ func get(args []string) {
 	requireStatus(code, 200, data)
 	var d docResp
 	unmarshal(data, &d)
+	title, markdown, shownVersion := d.Title, d.Markdown, d.Version
+	if *version > 0 {
+		rdata, rcode, err := call("GET", "/api/v1/docs/"+url.PathEscape(id)+"/versions/"+strconv.FormatInt(*version, 10), nil)
+		if err != nil {
+			fail(err)
+		}
+		requireStatus(rcode, 200, rdata)
+		var rev revisionResp
+		unmarshal(rdata, &rev)
+		title, markdown, shownVersion = rev.Title, rev.Markdown, rev.Version
+	}
 	fmt.Printf("id:        %s\n", d.ID)
-	fmt.Printf("title:     %s\n", d.Title)
+	fmt.Printf("title:     %s\n", title)
 	fmt.Printf("url:       %s\n", d.URL)
+	fmt.Printf("version:   %d\n", shownVersion)
 	fmt.Printf("protected: %v\n", d.Protected)
 	fmt.Printf("views:     %d\n", d.ViewCount)
 	fmt.Printf("created:   %s\n", ftime(d.CreatedAt))
 	fmt.Printf("expires:   %s\n", ftime(d.ExpiresAt))
 	if *content {
-		fmt.Printf("\n%s\n", d.Markdown)
+		fmt.Printf("\n%s\n", markdown)
 	}
+}
+
+func versions(args []string) {
+	fs := flag.NewFlagSet("versions", flag.ExitOnError)
+	_ = fs.Parse(args)
+	if fs.NArg() < 1 {
+		fail("usage: mdart versions <id|url>")
+	}
+	id := extractID(fs.Arg(0))
+	data, code, err := call("GET", "/api/v1/docs/"+url.PathEscape(id)+"/versions", nil)
+	if err != nil {
+		fail(err)
+	}
+	requireStatus(code, 200, data)
+	var revs []revisionResp
+	unmarshal(data, &revs)
+	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "VERSION\tCREATED\tTITLE")
+	for _, r := range revs {
+		fmt.Fprintf(tw, "%d\t%s\t%s\n", r.Version, ftime(r.CreatedAt), r.Title)
+	}
+	_ = tw.Flush()
+}
+
+func restore(args []string) {
+	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+	_ = fs.Parse(args)
+	if fs.NArg() < 2 {
+		fail("usage: mdart restore <id|url> <version>")
+	}
+	id := extractID(fs.Arg(0))
+	ver, err := strconv.ParseInt(fs.Arg(1), 10, 64)
+	if err != nil || ver <= 0 {
+		fail("version must be a positive integer")
+	}
+	data, code, err := call("POST", "/api/v1/docs/"+url.PathEscape(id)+"/restore", map[string]any{"version": ver})
+	if err != nil {
+		fail(err)
+	}
+	d := mustDoc(data, code)
+	fmt.Printf("restored %s to version %d (now version %d)\n", d.URL, ver, d.Version)
+}
+
+func exportDoc(args []string) {
+	fs := flag.NewFlagSet("export", flag.ExitOnError)
+	format := fs.String("format", "md", "export format: md or txt")
+	out := fs.String("o", "", "write to FILE instead of stdout")
+	_ = fs.Parse(args)
+	if fs.NArg() < 1 {
+		fail("usage: mdart export [--format md|txt] [-o FILE] <id|url>")
+	}
+	id := extractID(fs.Arg(0))
+	var content string
+	switch strings.ToLower(*format) {
+	case "md", "markdown":
+		data, code, err := call("GET", "/api/v1/docs/"+url.PathEscape(id), nil)
+		if err != nil {
+			fail(err)
+		}
+		content = mustDoc(data, code).Markdown
+	case "txt", "text":
+		data, code, err := call("GET", "/api/v1/docs/"+url.PathEscape(id)+"/text", nil)
+		if err != nil {
+			fail(err)
+		}
+		requireStatus(code, 200, data)
+		content = string(data)
+	case "pdf":
+		fail("PDF export is available from the document page's Export menu (PDF / print)")
+	default:
+		fail(fmt.Sprintf("unsupported export format %q (use md or txt)", *format))
+	}
+	if *out != "" {
+		if err := os.WriteFile(*out, []byte(content), 0o600); err != nil {
+			fail(err)
+		}
+		fmt.Printf("wrote %s\n", *out)
+		return
+	}
+	fmt.Print(content)
 }
 
 func update(args []string) {
@@ -355,6 +461,7 @@ func update(args []string) {
 	pwStdin := fs.Bool("password-stdin", false, "read new password gate from stdin")
 	clearPW := fs.Bool("clear-password", false, "remove the password gate")
 	ttl := fs.String("ttl", "", "new expiry: e.g. 30d, 12h, never")
+	baseVersion := fs.Int64("base-version", 0, "only update if the document is still at this version")
 	_ = fs.Parse(args)
 	if fs.NArg() < 1 {
 		fail("usage: mdart update [--title T] [--password P | --password-stdin | --clear-password] [--ttl 30d] <id|url> [file.md | -]")
@@ -395,6 +502,12 @@ func update(args []string) {
 	}
 	if *ttl != "" {
 		body["ttl"] = *ttl
+	}
+	if *baseVersion < 0 {
+		fail("base-version must be positive")
+	}
+	if *baseVersion > 0 {
+		body["baseVersion"] = *baseVersion
 	}
 	if len(body) == 0 {
 		fail("nothing to update: pass a file or at least one flag (--title, --password, --clear-password, --ttl)")
@@ -506,12 +619,20 @@ type docResp struct {
 	ID        string `json:"id"`
 	Title     string `json:"title"`
 	URL       string `json:"url"`
+	Version   int64  `json:"version"`
 	Markdown  string `json:"markdown"`
 	Protected bool   `json:"protected"`
 	ViewCount int    `json:"viewCount"`
 	CreatedAt int64  `json:"createdAt"`
 	UpdatedAt int64  `json:"updatedAt"`
 	ExpiresAt int64  `json:"expiresAt"`
+}
+
+type revisionResp struct {
+	Version   int64  `json:"version"`
+	Title     string `json:"title"`
+	Markdown  string `json:"markdown"`
+	CreatedAt int64  `json:"createdAt"`
 }
 
 func call(method, path string, body any) ([]byte, int, error) {

@@ -7,8 +7,10 @@ description: Use this skill when the user wants to publish a markdown artifact t
 
 mdart is a minimal self-hosted service that turns a markdown file into a
 rendered web page at an **unguessable** `/p/<id>` URL (with raw markdown at
-`/p/<id>/raw`). Default access is **anyone with the link**; an optional
-**per-document password** gates it. Prefer the mdart MCP tools when they are
+`/p/<id>/raw` and plain text at `/p/<id>/text`). Default access is **anyone
+with the link**; an optional **per-document password** gates it. Content
+changes create immutable versions that can be listed, read, and restored; the
+reader page's Export menu offers Markdown, plain text, and PDF (browser print). Prefer the mdart MCP tools when they are
 available — they need no local binary or credentials file. The `mdart` CLI is
 the fallback for hosts without an MCP connection.
 
@@ -16,9 +18,10 @@ the fallback for hosts without an MCP connection.
 
 - **MCP (preferred):** the mdart MCP server is connected and its tools are
   available (`publish_document`, `list_documents`, `get_document`,
-  `update_document`, `set_document_password`, `rotate_document`,
-  `delete_document`, `cleanup_documents`). The server URL/token live in the
-  MCP client config; nothing is needed on this host. Use these tools directly.
+  `list_document_versions`, `update_document`, `restore_document_version`,
+  `set_document_password`, `rotate_document`, `delete_document`,
+  `cleanup_documents`). The server URL/token live in the MCP client config;
+  nothing is needed on this host. Use these tools directly.
 - **CLI (fallback):** `mdart` is on PATH (e.g. `~/.local/bin/mdart`). If
   missing, build it from the mdart repo:
   `go build -o ~/.local/bin/mdart ./cmd/mdart`.
@@ -39,8 +42,11 @@ the fallback for hosts without an MCP connection.
 | Publish a file | `publish_document` (`markdown`, optional `title`, `password`, `ttl`) | `mdart publish [--title T] [--ttl 30d] <file.md>` |
 | Publish + password | `publish_document` with `password` | `printf '%s\n' '<pw>' \| mdart publish --password-stdin <file.md>` |
 | List everything | `list_documents` | `mdart list` |
-| Inspect one | `get_document` (`id`, `include_content: true` for source) | `mdart get [--content] <id\|url>` |
-| Replace content / rename | `update_document` (`id`, optional `title`, `markdown`, `ttl`) | `mdart update [--title T] [--ttl 30d] <id\|url> [file.md]` |
+| Inspect one | `get_document` (`id`, `include_content: true` for source, optional `version: N`) | `mdart get [--content] [--version N] <id\|url>` |
+| List versions | `list_document_versions` (`id`) | `mdart versions <id\|url>` |
+| Replace content / rename | `update_document` (`id`, optional `title`, `markdown`, `ttl`, `base_version`) | `mdart update [--title T] [--ttl 30d] [--base-version N] <id\|url> [file.md]` |
+| Restore an old version | `restore_document_version` (`id`, `version`) | `mdart restore <id\|url> <version>` |
+| Export | use the reader page Export menu, or `get_document` for Markdown | `mdart export [--format md\|txt] [-o FILE] <id\|url>` (PDF: page Export → PDF / print) |
 | Add / remove password | `set_document_password` (`password` or `clear: true`) | `printf '%s\n' '<pw>' \| mdart password --stdin <id\|url>` / `mdart password --clear <id\|url>` |
 | New unguessable link | `rotate_document` | `mdart rotate <id\|url>` |
 | Delete one | `delete_document` | `mdart delete <id\|url>` |
@@ -77,6 +83,16 @@ using `--password-stdin`).
    ones" → `cleanup_documents` / `cleanup --older-than-days N` (confirm N with
    the user before deleting); "remove this" → `delete_document` / `delete <id>`
    (confirm the id/title first).
+6. **Versions.** When updating a document you just read, pass `base_version` /
+   `--base-version` matching the `version` you last saw. A `409`/version
+   conflict means someone else changed it: fetch the current head, merge your
+   change, and retry — don't blindly overwrite. Use `list_document_versions` /
+   `get_document(version: N)` to inspect history and `restore_document_version`
+   to copy an old snapshot forward. Restoring never rewrites history or changes
+   password/expiry.
+7. **Export.** Report the document URL; the reader page has an **Export** menu
+   for Markdown (.md), plain text (.txt), and PDF (print/save as PDF). The CLI
+   `mdart export --format md|txt [-o FILE] <id>` is the programmatic path.
 
 ## Conventions
 
@@ -91,6 +107,9 @@ using `--password-stdin`).
 - Keep published artifacts out of tracked repos if they contain anything
   sensitive — publishing does not redact.
 - One document per logical artifact. Don't bundle unrelated notes into one doc.
+- Never edit a published doc by creating a duplicate; use `update_document` on
+  the existing id. Only metadata changes (password/TTL) don't create versions;
+  any title/Markdown change does.
 
 ## Anti-patterns
 
@@ -107,6 +126,8 @@ using `--password-stdin`).
 - ❌ Editing a published doc by re-`publish`ing (creates a duplicate). Use
   `update_document` / `update <id> <file>` to replace in place; the id/URL
   stays stable.
+- ❌ Forcing an update past a version conflict or assuming restore changes
+  access controls — restore only copies title and Markdown.
 - ❌ Guessing a server URL or token. If MCP tools aren't connected and the CLI
   creds file is absent, say so.
 

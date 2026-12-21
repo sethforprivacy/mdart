@@ -8,17 +8,18 @@ import (
 
 func TestRenderTemplates(t *testing.T) {
 	out, err := RenderPage(PageData{
-		Title:  "My Title",
-		Meta:   "June 1, 2026",
-		Body:   template.HTML("<p>Hello</p>"),
-		RawURL: "/p/abc/raw",
-		Views:  1,
+		Title:   "My Title",
+		Meta:    "June 1, 2026",
+		Body:    template.HTML("<p>Hello</p>"),
+		RawURL:  "/p/abc/raw",
+		TextURL: "/p/abc/text",
+		Views:   1,
 	})
 	if err != nil {
 		t.Fatalf("RenderPage: %v", err)
 	}
 	body := string(out)
-	for _, want := range []string{"<title>My Title</title>", "June 1, 2026", "<p>Hello</p>", "/p/abc/raw", "1 view"} {
+	for _, want := range []string{"<title>My Title</title>", "June 1, 2026", "<p>Hello</p>", "/p/abc/raw", "/p/abc/text", "1 view", "Export", "Markdown (.md)", "Plain text (.txt)", "PDF (print)"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page missing %q: %s", want, body)
 		}

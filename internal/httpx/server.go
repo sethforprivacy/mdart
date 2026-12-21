@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"strconv"
@@ -31,7 +32,7 @@ const (
 	defaultUnlockWin = 5 * time.Minute
 	argonConcurrency = 2
 	argonWaitTimeout = 5 * time.Second
-	htmlCSP          = "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; media-src https:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+	htmlCSP          = "default-src 'none'; script-src 'sha256-niuVO98moxSENO7J7wh3ZzmvcTapqieKogvVMFlhMSE='; style-src 'unsafe-inline'; img-src https: data:; media-src https:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
 
 // Config controls a Server.
@@ -106,6 +107,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", s.landing)
 	mux.HandleFunc("GET /p/{id}", s.view)
 	mux.HandleFunc("GET /p/{id}/raw", s.raw)
+	mux.HandleFunc("GET /p/{id}/text", s.text)
 	mux.HandleFunc("POST /p/{id}/unlock", s.unlock)
 
 	// Management API (bearer token).
@@ -114,6 +116,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/docs/{id}", s.get)
 	mux.HandleFunc("PUT /api/v1/docs/{id}", s.update)
 	mux.HandleFunc("DELETE /api/v1/docs/{id}", s.delete)
+	mux.HandleFunc("GET /api/v1/docs/{id}/text", s.apiText)
+	mux.HandleFunc("GET /api/v1/docs/{id}/versions", s.listVersions)
+	mux.HandleFunc("GET /api/v1/docs/{id}/versions/{version}", s.getVersion)
+	mux.HandleFunc("POST /api/v1/docs/{id}/restore", s.restore)
 	mux.HandleFunc("POST /api/v1/docs/{id}/rotate", s.rotate)
 	mux.HandleFunc("POST /api/v1/cleanup", s.cleanup)
 
@@ -283,11 +289,12 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 	}
 	meta := time.Unix(d.CreatedAt, 0).UTC().Format("January 2, 2006")
 	body, err := page.RenderPage(page.PageData{
-		Title:  d.Title,
-		Meta:   meta,
-		Body:   template.HTML(html),
-		RawURL: "/p/" + d.ID + "/raw",
-		Views:  d.ViewCount + 1,
+		Title:   d.Title,
+		Meta:    meta,
+		Body:    template.HTML(html),
+		RawURL:  "/p/" + d.ID + "/raw",
+		TextURL: "/p/" + d.ID + "/text",
+		Views:   d.ViewCount + 1,
 	})
 	if err != nil {
 		htmlErr(w, http.StatusInternalServerError, "Render failed", "Unable to render document.")
@@ -296,21 +303,83 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 	writeHTML(w, http.StatusOK, body)
 }
 
-func (s *Server) raw(w http.ResponseWriter, r *http.Request) {
+// requirePublicFile loads a document for a public file endpoint
+// (raw Markdown or plain text), enforcing expiry and the password gate.
+func (s *Server) requirePublicFile(w http.ResponseWriter, r *http.Request) (store.Doc, bool) {
 	d, ok := s.loadValid(r.PathValue("id"))
 	if !ok {
 		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "document not found", http.StatusNotFound)
-		return
+		return store.Doc{}, false
 	}
 	if d.Protected() && !s.cookieOK(r, d) {
 		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "password required", http.StatusUnauthorized)
+		return store.Doc{}, false
+	}
+	return d, true
+}
+
+func downloadRequested(r *http.Request) bool {
+	q := strings.ToLower(r.URL.Query().Get("download"))
+	return q == "1" || q == "true" || q == "yes"
+}
+
+func setDownload(w http.ResponseWriter, title, id, ext string) {
+	if cd := mime.FormatMediaType("attachment", map[string]string{
+		"filename": downloadFilename(title, id, ext),
+	}); cd != "" {
+		w.Header().Set("Content-Disposition", cd)
+	}
+}
+
+func downloadFilename(title, id, ext string) string {
+	name := strings.Map(func(r rune) rune {
+		if r == '/' || r == '\\' || r == '"' || r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(title))
+	name = strings.TrimSpace(name)
+	if rs := []rune(name); len(rs) > 80 {
+		name = string(rs[:80])
+	}
+	if name == "" {
+		name = id
+	}
+	return name + "." + ext
+}
+
+func (s *Server) raw(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.requirePublicFile(w, r)
+	if !ok {
 		return
 	}
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	if downloadRequested(r) {
+		setDownload(w, d.Title, d.ID, "md")
+	}
 	_, _ = fmt.Fprint(w, d.Markdown)
+}
+
+func (s *Server) text(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.requirePublicFile(w, r)
+	if !ok {
+		return
+	}
+	body, err := render.ToText(d.Markdown)
+	if err != nil {
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "render failed", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if downloadRequested(r) {
+		setDownload(w, d.Title, d.ID, "txt")
+	}
+	_, _ = fmt.Fprint(w, body)
 }
 
 func (s *Server) unlock(w http.ResponseWriter, r *http.Request) {
@@ -447,11 +516,29 @@ type docMeta struct {
 	ID        string `json:"id"`
 	Title     string `json:"title"`
 	URL       string `json:"url"`
+	Version   int64  `json:"version"`
 	CreatedAt int64  `json:"createdAt"`
 	UpdatedAt int64  `json:"updatedAt"`
 	ExpiresAt int64  `json:"expiresAt"`
 	ViewCount int    `json:"viewCount"`
 	Protected bool   `json:"protected"`
+}
+
+type revisionMeta struct {
+	Version   int64  `json:"version"`
+	Title     string `json:"title"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+type revisionFull struct {
+	Version   int64  `json:"version"`
+	Title     string `json:"title"`
+	Markdown  string `json:"markdown"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+type restoreReq struct {
+	Version int64 `json:"version"`
 }
 
 type docFull struct {
@@ -462,6 +549,7 @@ type docFull struct {
 func metaOf(d store.Doc, baseURL string) docMeta {
 	return docMeta{
 		ID: d.ID, Title: d.Title, URL: strings.TrimRight(baseURL, "/") + "/p/" + d.ID,
+		Version:   d.Version,
 		CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt, ExpiresAt: d.ExpiresAt,
 		ViewCount: d.ViewCount, Protected: d.Protected(),
 	}
@@ -476,10 +564,11 @@ type createReq struct {
 }
 
 type updateReq struct {
-	Title    *string `json:"title"`
-	Markdown *string `json:"markdown"`
-	Password *string `json:"password"`
-	TTL      *string `json:"ttl"`
+	Title       *string `json:"title"`
+	Markdown    *string `json:"markdown"`
+	Password    *string `json:"password"`
+	TTL         *string `json:"ttl"`
+	BaseVersion *int64  `json:"baseVersion"`
 }
 
 type cleanupReq struct {
@@ -554,6 +643,80 @@ func (s *Server) delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) apiText(w http.ResponseWriter, r *http.Request) {
+	if !s.auth(w, r) {
+		return
+	}
+	d, err := s.getDoc(r.PathValue("id"))
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	body, err := render.ToText(d.Markdown)
+	if err != nil {
+		writeAPIError(w, apiError(http.StatusInternalServerError, "render failed"))
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if downloadRequested(r) {
+		setDownload(w, d.Title, d.ID, "txt")
+	}
+	_, _ = fmt.Fprint(w, body)
+}
+
+func (s *Server) listVersions(w http.ResponseWriter, r *http.Request) {
+	if !s.auth(w, r) {
+		return
+	}
+	revs, err := s.listRevisions(r.PathValue("id"))
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	out := make([]revisionMeta, 0, len(revs))
+	for _, rev := range revs {
+		out = append(out, revisionMeta{Version: rev.Version, Title: rev.Title, CreatedAt: rev.CreatedAt})
+	}
+	jsonOut(w, http.StatusOK, out)
+}
+
+func (s *Server) getVersion(w http.ResponseWriter, r *http.Request) {
+	if !s.auth(w, r) {
+		return
+	}
+	n, err := strconv.ParseInt(r.PathValue("version"), 10, 64)
+	if err != nil || n <= 0 {
+		jsonErr(w, http.StatusBadRequest, "invalid version")
+		return
+	}
+	_, rev, err := s.getDocRevision(r.PathValue("id"), n)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	jsonOut(w, http.StatusOK, revisionFull{
+		Version: rev.Version, Title: rev.Title, Markdown: rev.Markdown, CreatedAt: rev.CreatedAt,
+	})
+}
+
+func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
+	if !s.auth(w, r) {
+		return
+	}
+	var req restoreReq
+	if code, err := s.readJSON(w, r, &req); err != nil {
+		jsonErr(w, code, err.Error())
+		return
+	}
+	d, err := s.restoreDoc(r.PathValue("id"), req.Version)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	jsonOut(w, http.StatusOK, docFull{metaOf(d, s.cfg.BaseURL), d.Markdown})
 }
 
 func (s *Server) rotate(w http.ResponseWriter, r *http.Request) {

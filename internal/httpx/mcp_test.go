@@ -113,14 +113,16 @@ func TestMCPAuthAndTools(t *testing.T) {
 		t.Fatalf("list tools: %v", err)
 	}
 	want := map[string]bool{
-		"publish_document":      false,
-		"list_documents":        true,
-		"get_document":          true,
-		"update_document":       false,
-		"set_document_password": false,
-		"rotate_document":       false,
-		"delete_document":       false,
-		"cleanup_documents":     false,
+		"publish_document":         false,
+		"list_documents":           true,
+		"get_document":             true,
+		"list_document_versions":   true,
+		"update_document":          false,
+		"restore_document_version": false,
+		"set_document_password":    false,
+		"rotate_document":          false,
+		"delete_document":          false,
+		"cleanup_documents":        false,
 	}
 	if len(res.Tools) != len(want) {
 		t.Errorf("got %d tools, want %d", len(res.Tools), len(want))
@@ -339,14 +341,16 @@ func TestMCPInitializeAnnotationsAndSchemas(t *testing.T) {
 		idemp    bool
 	}
 	want := map[string]wantMeta{
-		"publish_document":      {false, false, false},
-		"list_documents":        {true, false, true},
-		"get_document":          {true, false, true},
-		"update_document":       {false, false, true},
-		"set_document_password": {false, false, true},
-		"rotate_document":       {false, true, false},
-		"delete_document":       {false, true, true},
-		"cleanup_documents":     {false, true, true},
+		"publish_document":         {false, false, false},
+		"list_documents":           {true, false, true},
+		"get_document":             {true, false, true},
+		"list_document_versions":   {true, false, true},
+		"update_document":          {false, false, true},
+		"restore_document_version": {false, false, false},
+		"set_document_password":    {false, false, true},
+		"rotate_document":          {false, true, false},
+		"delete_document":          {false, true, true},
+		"cleanup_documents":        {false, true, true},
 	}
 	for _, tool := range res.Tools {
 		wm, ok := want[tool.Name]
@@ -401,6 +405,10 @@ func TestMCPInitializeAnnotationsAndSchemas(t *testing.T) {
 		case "list_documents", "cleanup_documents":
 			if len(required) != 0 {
 				t.Errorf("%s required = %v, want none", tool.Name, required)
+			}
+		case "restore_document_version":
+			if len(required) != 2 || required[0] != "id" || required[1] != "version" {
+				t.Errorf("%s required = %v, want [id version]", tool.Name, required)
 			}
 		default:
 			if len(required) != 1 || required[0] != "id" {
@@ -472,7 +480,7 @@ func TestMCPAllToolEdgeCases(t *testing.T) {
 	_, ts, cs := newMCPTestSession(t, func() time.Time { return now })
 
 	// Missing required arguments fail input validation as a tool error.
-	for _, name := range []string{"publish_document", "get_document", "update_document", "set_document_password", "rotate_document", "delete_document"} {
+	for _, name := range []string{"publish_document", "get_document", "list_document_versions", "update_document", "restore_document_version", "set_document_password", "rotate_document", "delete_document"} {
 		res := callTool(t, cs, name, map[string]any{})
 		if !res.IsError {
 			t.Errorf("%s with no args: expected tool error", name)
@@ -636,5 +644,85 @@ func TestMCPAllToolEdgeCases(t *testing.T) {
 	list := decodeTool[listOutput](t, callTool(t, cs, "list_documents", nil)).Documents
 	if len(list) != 1 || list[0].ID != recent.ID {
 		t.Errorf("final list = %+v, want only %s", list, recent.ID)
+	}
+}
+
+func TestMCPVersionsConflictAndRestore(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	_, _, cs := newMCPTestSession(t, func() time.Time { return now })
+
+	doc := decodeTool[mcpDoc](t, callTool(t, cs, "publish_document", map[string]any{
+		"markdown": "# V1\n\nfirst",
+	}))
+	if doc.Version != 1 {
+		t.Fatalf("publish version = %d, want 1", doc.Version)
+	}
+	now = now.Add(time.Minute)
+	v2 := decodeTool[mcpDoc](t, callTool(t, cs, "update_document", map[string]any{
+		"id": doc.ID, "title": "V2", "markdown": "# V2\n\nsecond", "base_version": 1,
+	}))
+	if v2.Version != 2 {
+		t.Fatalf("update version = %d, want 2", v2.Version)
+	}
+	stale := callTool(t, cs, "update_document", map[string]any{
+		"id": doc.ID, "markdown": "stale", "base_version": 1,
+	})
+	if !stale.IsError || !strings.Contains(toolText(t, stale), "version conflict") {
+		t.Fatalf("stale update = isError:%v text:%q", stale.IsError, toolText(t, stale))
+	}
+	// Metadata-only update (same content) keeps the version.
+	same := decodeTool[mcpDoc](t, callTool(t, cs, "update_document", map[string]any{
+		"id": doc.ID, "ttl": "12h", "base_version": 2,
+	}))
+	if same.Version != 2 {
+		t.Fatalf("metadata update bumped version: %+v", same)
+	}
+	versions := decodeTool[listVersionsOutput](t, callTool(t, cs, "list_document_versions", map[string]any{"id": doc.URL}))
+	if len(versions.Versions) != 2 || versions.Versions[0].Version != 2 || versions.Versions[1].Version != 1 {
+		t.Fatalf("versions = %+v", versions.Versions)
+	}
+	if versions.Versions[0].Title != "V2" || versions.Versions[1].Title != "V1" {
+		t.Fatalf("version titles = %+v", versions.Versions)
+	}
+	old := decodeTool[mcpDoc](t, callTool(t, cs, "get_document", map[string]any{
+		"id": doc.ID, "version": 1,
+	}))
+	if old.Version != 1 || old.Title != "V1" || old.Markdown != "# V1\n\nfirst" {
+		t.Fatalf("historical get = %+v", old)
+	}
+	for _, args := range []map[string]any{
+		{"id": doc.ID, "version": 0},
+		{"id": doc.ID, "version": 99},
+		{"id": "missing", "version": 1},
+	} {
+		if res := callTool(t, cs, "get_document", args); !res.IsError {
+			t.Errorf("historical get args=%v should fail", args)
+		}
+	}
+	now = now.Add(time.Minute)
+	restored := decodeTool[mcpDoc](t, callTool(t, cs, "restore_document_version", map[string]any{
+		"id": doc.ID, "version": 1,
+	}))
+	if restored.Version != 3 || restored.Title != "V1" {
+		t.Fatalf("restore result = %+v", restored)
+	}
+	head := decodeTool[mcpDoc](t, callTool(t, cs, "get_document", map[string]any{
+		"id": doc.ID, "include_content": true,
+	}))
+	if head.Markdown != "# V1\n\nfirst" || head.Version != 3 {
+		t.Fatalf("restored head = %+v", head)
+	}
+	versions = decodeTool[listVersionsOutput](t, callTool(t, cs, "list_document_versions", map[string]any{"id": doc.ID}))
+	if len(versions.Versions) != 3 || versions.Versions[0].Version != 3 {
+		t.Fatalf("versions after restore = %+v", versions.Versions)
+	}
+	for _, args := range []map[string]any{
+		{"id": doc.ID, "version": 0},
+		{"id": doc.ID, "version": 99},
+		{"id": "missing", "version": 1},
+	} {
+		if res := callTool(t, cs, "restore_document_version", args); !res.IsError {
+			t.Errorf("restore args=%v should fail", args)
+		}
 	}
 }

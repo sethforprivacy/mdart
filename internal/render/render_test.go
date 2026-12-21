@@ -70,3 +70,96 @@ func TestHeadingEdgeCases(t *testing.T) {
 		t.Errorf("empty title changed source: %q", got)
 	}
 }
+
+func TestToText(t *testing.T) {
+	src := strings.Join([]string{
+		"# Title",
+		"",
+		"Paragraph with **bold** and [link](https://example.com) and `code`.",
+		"",
+		"> quote line",
+		">",
+		"> quote two",
+		"",
+		"1. first",
+		"2. second",
+		"   - nested",
+		"",
+		"- [x] done",
+		"- [ ] todo",
+		"",
+		"| A | B |",
+		"|---|---|",
+		"| 1 | 2 |",
+		"",
+		"```go",
+		`fmt.Println("hi")`,
+		"```",
+		"",
+		"---",
+		"",
+		"![alt](img.png)",
+		"",
+		"<div>raw html</div>",
+		"",
+		"<https://auto.example>",
+		"<user@example.com>",
+		"[https://same.example](https://same.example)",
+		"![](noalt.png)",
+		"",
+		"    indented code line",
+		"",
+		"- hard line one  ",
+		"  hard line two",
+		"",
+		"- loose item",
+		"",
+		"  second paragraph",
+		"",
+		"  ```",
+		"  nested code",
+		"  ```",
+	}, "\n")
+	out, err := ToText(src)
+	if err != nil {
+		t.Fatalf("ToText: %v", err)
+	}
+	for _, want := range []string{
+		"Title\n",
+		"Paragraph with bold and link (https://example.com) and code.",
+		"> quote line",
+		"1. first",
+		"2. second",
+		"- nested",
+		"[x] done",
+		"[ ] todo",
+		"A | B",
+		"1 | 2",
+		`fmt.Println("hi")`,
+		"----",
+		"alt (img.png)",
+		"https://auto.example",
+		"user@example.com",
+		"https://same.example",
+		"(noalt.png)",
+		"indented code line",
+		"- loose item",
+		"second paragraph",
+		"nested code",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("ToText missing %q:\n%s", want, out)
+		}
+	}
+	for _, bad := range []string{"**", "`code`", "<div>", "raw html"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("ToText leaked %q:\n%s", bad, out)
+		}
+	}
+	if got, err := ToText(""); err != nil || got != "" {
+		t.Errorf("ToText empty = %q, %v", got, err)
+	}
+	if got, err := ToText("   \n\n"); err != nil || got != "" {
+		t.Errorf("ToText blank = %q, %v", got, err)
+	}
+}

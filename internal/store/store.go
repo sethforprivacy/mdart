@@ -11,10 +11,13 @@ import (
 	"time"
 )
 
-// ErrNotFound is returned when a document id does not exist.
+// ErrNotFound is returned when a document, version, or revision does not exist.
 var ErrNotFound = errors.New("document not found")
 
-// Doc is a published markdown document.
+// ErrConflict is returned when a conditional update's base version is stale.
+var ErrConflict = errors.New("version conflict")
+
+// Doc is a published markdown document (the current head).
 type Doc struct {
 	ID           string
 	Title        string
@@ -24,6 +27,16 @@ type Doc struct {
 	UpdatedAt    int64  // unix seconds
 	ExpiresAt    int64  // unix seconds; 0 means never
 	ViewCount    int
+	Version      int64 // current immutable content revision
+}
+
+// Revision is one immutable snapshot of a document's title and markdown.
+type Revision struct {
+	DocID     string
+	Version   int64
+	Title     string
+	Markdown  string // omitted by ListRevisions
+	CreatedAt int64  // unix seconds
 }
 
 // Expired reports whether the document has passed its expiry (if any).
@@ -41,7 +54,12 @@ type Store interface {
 	Get(string) (Doc, error)
 	List() ([]Doc, error)
 	Count() (int64, error)
-	Update(id, title, markdown string, expiresAt int64) error
+	// Update writes the editable fields. When title or markdown changes it
+	// appends a new immutable revision; baseVersion > 0 fails with ErrConflict
+	// if the current head version differs.
+	Update(id, title, markdown string, expiresAt, baseVersion int64) error
+	ListRevisions(id string) ([]Revision, error)
+	GetRevision(id string, version int64) (Revision, error)
 	SetPassword(id, hash string) error
 	ClearPassword(id string) error
 	Rotate(oldID, newID string) error
@@ -80,8 +98,19 @@ func Open(cfg Config) (Store, error) {
 func scanDoc(row interface{ Scan(...any) error }) (Doc, error) {
 	var d Doc
 	err := row.Scan(&d.ID, &d.Title, &d.Markdown, &d.PasswordHash,
-		&d.CreatedAt, &d.UpdatedAt, &d.ExpiresAt, &d.ViewCount)
+		&d.CreatedAt, &d.UpdatedAt, &d.ExpiresAt, &d.ViewCount, &d.Version)
 	return d, err
+}
+
+func scanRevision(row interface{ Scan(...any) error }, withBody bool) (Revision, error) {
+	var r Revision
+	var err error
+	if withBody {
+		err = row.Scan(&r.DocID, &r.Version, &r.Title, &r.Markdown, &r.CreatedAt)
+	} else {
+		err = row.Scan(&r.DocID, &r.Version, &r.Title, &r.CreatedAt)
+	}
+	return r, err
 }
 
 func affected(res sql.Result) error {

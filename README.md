@@ -4,10 +4,13 @@ Minimal. Lightweight. Open source. Self-hosted.
 
 `mdart` makes markdown publishing agentic and easy: one small Go binary turns a Markdown
 file into a rendered web page at an **unguessable** `/p/<id>` link (with raw
-markdown at `/p/<id>/raw`). Anyone with the link can read it by default; an
-optional **per-document password** gates it.
+markdown at `/p/<id>/raw` and plain text at `/p/<id>/text`). Anyone with the link
+can read it by default; an optional **per-document password** gates it. Every
+content change creates an immutable version that can be inspected or restored,
+and the reader page has an Export menu for Markdown, plain text, and PDF (via the
+browser's print dialog — no PDF renderer on the server).
 
-Driven by an agent (MCP server + CLI + REST API + [skill](skills/mdart/SKILL.md)), not a UI.
+Driven by an agent (MCP server + CLI + REST API + [skill](skills/mdart/SKILL.md)), not an editor UI.
 
 ## Set it up with an AI agent
 
@@ -55,12 +58,39 @@ mdart list
 ```
 
 `mdart` is the server (`serve`), container healthcheck (`health`), and
-management CLI (`publish` / `list` / `get` / `update` / `delete` / `password` /
-`rotate` / `cleanup`). Run `mdart -h` or `mdart <cmd> -h` for the full surface.
+management CLI (`publish` / `list` / `get` / `versions` / `restore` / `export` /
+`update` / `delete` / `password` / `rotate` / `cleanup`). Run `mdart -h` or
+`mdart <cmd> -h` for the full surface.
 Configuration is via the `MDART_*` environment variables shown in
 [docker-compose.yaml](docker-compose.yaml). `MDART_BASE_URL` is required:
 without it the URLs mdart prints and returns are relative, which agents and
 `mdart get` cannot use, so `serve` refuses to start.
+
+## Versions, restore, and exports
+
+An update that changes a document's title or Markdown appends an immutable
+revision (`version` 1, 2, 3, …); metadata-only changes such as password or TTL
+do not create a version. `docs` holds the current head, and restoring an old
+version copies it into a new head revision — history is never rewritten, and
+password/expiry stay as they are now. Existing databases are migrated
+automatically on startup with the current document backfilled as version 1.
+
+```sh
+mdart versions <id>                     # list revisions, newest first
+mdart get --version 2 --content <id>    # read a historical snapshot
+mdart restore <id> 1                    # restore version 1 as a new head version
+mdart update --base-version 2 <id> file.md  # fail with 409 if the head moved
+```
+
+Management API routes: `GET /api/v1/docs/{id}/versions`,
+`GET /api/v1/docs/{id}/versions/{version}`, `POST /api/v1/docs/{id}/restore`,
+and `GET /api/v1/docs/{id}/text`. `PUT /api/v1/docs/{id}` accepts an optional
+`baseVersion` and returns `409` when it is stale. `mdart export --format md|txt
+[-o FILE] <id>` downloads Markdown or plain text; Markdown is also at
+`/p/<id>/raw`, plain text at `/p/<id>/text` (both honor the password gate and
+take `?download=1` for an attachment). PDF export is the **Export → PDF (print)**
+button on the reader page, which opens the browser's print/save-as-PDF dialog
+with print CSS — intentionally no server-side PDF engine.
 
 ## Connect an agent over MCP
 
@@ -148,19 +178,25 @@ bearer_token_env_var = "MDART_API_TOKEN"
 
 Any client that speaks Streamable HTTP and sends an `Authorization` header works
 the same way. Tools mirror the management API and CLI: `publish_document`,
-`list_documents`, `get_document`, `update_document`, `set_document_password`,
-`rotate_document`, `delete_document`, and `cleanup_documents`. Markdown is
-passed as text (the agent reads files locally), and the server's instructions
-and tool descriptions carry the publishing conventions. Clients that cannot
+`list_documents`, `get_document` (optional `version`), `list_document_versions`,
+`update_document` (optional `base_version`), `restore_document_version`,
+`set_document_password`, `rotate_document`, `delete_document`, and
+`cleanup_documents`. Markdown is passed as text (the agent reads files locally),
+and the server's instructions and tool descriptions carry the publishing
+conventions. Clients that cannot
 send custom headers (such as claude.ai custom connectors) are not supported
 yet; they need OAuth/OIDC.
 
 ## Storage
 
-mdart stores documents in SQLite at `MDART_DB` (WAL, one writer) unless
-`MDART_DB_BACKEND=postgres` and `MDART_DATABASE_URL` are set. The Postgres
-schema is created on startup; there is no migration from an existing SQLite
-file. Either backend stores markdown in cleartext.
+mdart stores documents and their immutable `revisions` in SQLite at `MDART_DB`
+(WAL, one writer) unless `MDART_DB_BACKEND=postgres` and
+`MDART_DATABASE_URL` are set. The Postgres schema is created on startup; there
+is no migration from an existing SQLite file. Existing SQLite/Postgres
+databases get the `revisions` table and `docs.version` column automatically,
+with current documents backfilled as version 1. Rotating or deleting a document
+moves/removes its revisions; metadata-only updates do not add versions. Either
+backend stores markdown in cleartext.
 
 The Postgres contract test runs only when `MDART_TEST_DATABASE_URL` is set and
 the database name ends in `_test` (it refuses otherwise); it truncates the
@@ -175,9 +211,10 @@ counts table rows, so it includes expired documents until the next sweep.
 ## Security model & caveats
 
 - **Not end-to-end encrypted:** the server stores markdown in cleartext in
-  SQLite (file mode `0600`) or Postgres. The optional password gate hides
-  documents from casual readers, not from the host. This is intended as this is
-  meant to be self-hosted where you trust the data store.
+  SQLite (file mode `0600`) or Postgres, including every historical revision.
+  The optional password gate hides documents (and their exports) from casual
+  readers, not from the host. This is intended as this is meant to be
+  self-hosted where you trust the data store.
 - **Capability URLs:** unguessable `/p/<id>` links can still end up in
   reverse-proxy access logs, browser history, or chat unfurlers. Use
   `mdart rotate <id>` if a link leaks.

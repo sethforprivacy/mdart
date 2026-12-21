@@ -22,6 +22,9 @@ Workflow:
 - Publish without a password unless the user explicitly asks for one.
 - Report the returned url verbatim to the user, and mention whether the document is password-protected.
 - Use update_document with the existing id/url to change a document; do not publish a duplicate. Find ids with list_documents.
+- Every content change creates an immutable version. Pass base_version from your last get_document to update_document to avoid overwriting concurrent changes; on "version conflict", fetch the current head and merge before retrying.
+- list_document_versions shows history; get_document with version reads an old snapshot; restore_document_version copies an old snapshot forward as a new head version.
+- Markdown/text exports are available at /p/<id>/raw and /p/<id>/text; PDF is printed from the page in a browser.
 - Confirm with the user before delete_document, rotate_document, or cleanup_documents. For cleanup_documents confirm the age window first.
 - Changing or clearing a password immediately invalidates existing unlock sessions. rotate_document gives a new unguessable link and breaks the old one.
 - Never publish credentials, tokens, .env contents, or other secrets: the server stores Markdown in cleartext, and a password gate hides it only from casual readers.`
@@ -35,6 +38,8 @@ const (
 	toolTitleRotate   = "Rotate document link"
 	toolTitleDelete   = "Delete document"
 	toolTitleCleanup  = "Clean up documents"
+	toolTitleVersions = "List document versions"
+	toolTitleRestore  = "Restore document version"
 )
 
 type mcpDoc struct {
@@ -42,6 +47,7 @@ type mcpDoc struct {
 	Title     string `json:"title"`
 	URL       string `json:"url"`
 	RawURL    string `json:"rawUrl"`
+	Version   int64  `json:"version"`
 	Protected bool   `json:"protected"`
 	ViewCount int    `json:"viewCount"`
 	CreatedAt int64  `json:"createdAt"`
@@ -50,9 +56,20 @@ type mcpDoc struct {
 	Markdown  string `json:"markdown,omitempty" jsonschema:"Markdown source; only included when requested"`
 }
 
+type mcpRevision struct {
+	Version   int64  `json:"version"`
+	Title     string `json:"title"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+type listVersionsOutput struct {
+	Versions []mcpRevision `json:"versions"`
+}
+
 func mcpDocFromMeta(m docMeta, markdown string) mcpDoc {
 	return mcpDoc{
 		ID: m.ID, Title: m.Title, URL: m.URL, RawURL: m.URL + "/raw",
+		Version:   m.Version,
 		Protected: m.Protected, ViewCount: m.ViewCount,
 		CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt, ExpiresAt: m.ExpiresAt,
 		Markdown: markdown,
@@ -83,13 +100,20 @@ type listOutput struct {
 type getInput struct {
 	ID             string `json:"id" jsonschema:"Document id or full /p/<id> URL"`
 	IncludeContent bool   `json:"include_content,omitempty" jsonschema:"Include the Markdown source in the result"`
+	Version        *int64 `json:"version,omitempty" jsonschema:"Optional historical version number to read instead of the head"`
 }
 
 type updateInput struct {
-	ID       string  `json:"id" jsonschema:"Document id or full /p/<id> URL"`
-	Title    *string `json:"title,omitempty" jsonschema:"New display title"`
-	Markdown *string `json:"markdown,omitempty" jsonschema:"New Markdown source"`
-	TTL      *string `json:"ttl,omitempty" jsonschema:"New expiry such as 30d or 12h; use never to remove expiry"`
+	ID          string  `json:"id" jsonschema:"Document id or full /p/<id> URL"`
+	Title       *string `json:"title,omitempty" jsonschema:"New display title"`
+	Markdown    *string `json:"markdown,omitempty" jsonschema:"New Markdown source"`
+	TTL         *string `json:"ttl,omitempty" jsonschema:"New expiry such as 30d or 12h; use never to remove expiry"`
+	BaseVersion *int64  `json:"base_version,omitempty" jsonschema:"Require the document to still be at this version; returns a conflict error otherwise"`
+}
+
+type restoreInput struct {
+	ID      string `json:"id" jsonschema:"Document id or full /p/<id> URL"`
+	Version int64  `json:"version" jsonschema:"Version number to restore (see list_document_versions)"`
 }
 
 type passwordInput struct {
@@ -167,7 +191,7 @@ func (s *Server) newMCPHandler() http.Handler {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "update_document",
 		Title:       toolTitleUpdate,
-		Description: "Update an existing document's title, Markdown content, or expiry in place; the id and URL stay stable. Pass at least one of title, markdown, or ttl. Use set_document_password to change the password.",
+		Description: "Update an existing document's title, Markdown content, or expiry in place; the id and URL stay stable. A content change appends an immutable version. Pass at least one of title, markdown, or ttl, and optionally base_version for conflict detection. Use set_document_password to change the password.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:           toolTitleUpdate,
 			ReadOnlyHint:    false,
@@ -176,6 +200,32 @@ func (s *Server) newMCPHandler() http.Handler {
 			OpenWorldHint:   boolPtr(false),
 		},
 	}, s.mcpUpdate)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_document_versions",
+		Title:       toolTitleVersions,
+		Description: "List a document's immutable content versions, newest first (metadata only).",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           toolTitleVersions,
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   boolPtr(false),
+		},
+	}, s.mcpListVersions)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "restore_document_version",
+		Title:       toolTitleRestore,
+		Description: "Copy an older version's title and Markdown into a new head version. Immutable history is preserved; password and expiry are unchanged.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           toolTitleRestore,
+			ReadOnlyHint:    false,
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  false,
+			OpenWorldHint:   boolPtr(false),
+		},
+	}, s.mcpRestore)
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "set_document_password",
@@ -304,6 +354,17 @@ func (s *Server) mcpList(_ context.Context, _ *mcp.CallToolRequest, _ listInput)
 }
 
 func (s *Server) mcpGet(_ context.Context, _ *mcp.CallToolRequest, in getInput) (*mcp.CallToolResult, mcpDoc, error) {
+	if in.Version != nil {
+		d, rev, err := s.getDocRevision(in.ID, *in.Version)
+		if err != nil {
+			return nil, mcpDoc{}, err
+		}
+		out := s.mcpDocOf(d, false)
+		out.Title = rev.Title
+		out.Version = rev.Version
+		out.Markdown = rev.Markdown
+		return nil, out, nil
+	}
 	d, err := s.getDoc(in.ID)
 	if err != nil {
 		return nil, mcpDoc{}, err
@@ -311,11 +372,33 @@ func (s *Server) mcpGet(_ context.Context, _ *mcp.CallToolRequest, in getInput) 
 	return nil, s.mcpDocOf(d, in.IncludeContent), nil
 }
 
+func (s *Server) mcpListVersions(_ context.Context, _ *mcp.CallToolRequest, in idInput) (*mcp.CallToolResult, listVersionsOutput, error) {
+	revs, err := s.listRevisions(in.ID)
+	if err != nil {
+		return nil, listVersionsOutput{}, err
+	}
+	out := make([]mcpRevision, 0, len(revs))
+	for _, rev := range revs {
+		out = append(out, mcpRevision{Version: rev.Version, Title: rev.Title, CreatedAt: rev.CreatedAt})
+	}
+	return nil, listVersionsOutput{Versions: out}, nil
+}
+
 func (s *Server) mcpUpdate(_ context.Context, _ *mcp.CallToolRequest, in updateInput) (*mcp.CallToolResult, mcpDoc, error) {
 	if in.Title == nil && in.Markdown == nil && in.TTL == nil {
 		return nil, mcpDoc{}, apiError(http.StatusBadRequest, "nothing to update: pass title, markdown, or ttl")
 	}
-	d, err := s.updateDoc(in.ID, updateReq{Title: in.Title, Markdown: in.Markdown, TTL: in.TTL})
+	d, err := s.updateDoc(in.ID, updateReq{
+		Title: in.Title, Markdown: in.Markdown, TTL: in.TTL, BaseVersion: in.BaseVersion,
+	})
+	if err != nil {
+		return nil, mcpDoc{}, err
+	}
+	return nil, s.mcpDocOf(d, false), nil
+}
+
+func (s *Server) mcpRestore(_ context.Context, _ *mcp.CallToolRequest, in restoreInput) (*mcp.CallToolResult, mcpDoc, error) {
+	d, err := s.restoreDoc(in.ID, in.Version)
 	if err != nil {
 		return nil, mcpDoc{}, err
 	}

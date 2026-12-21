@@ -87,6 +87,7 @@ func (s *Server) createDoc(req createReq) (store.Doc, error) {
 	if err := s.store.Create(d); err != nil {
 		return store.Doc{}, apiError(http.StatusInternalServerError, "create failed")
 	}
+	d.Version = 1
 	return d, nil
 }
 
@@ -126,6 +127,14 @@ func (s *Server) updateDoc(rawID string, req updateReq) (store.Doc, error) {
 	if err != nil {
 		return store.Doc{}, err
 	}
+	if req.BaseVersion != nil {
+		if *req.BaseVersion <= 0 {
+			return store.Doc{}, apiError(http.StatusBadRequest, "baseVersion must be positive")
+		}
+		if *req.BaseVersion != d.Version {
+			return store.Doc{}, apiError(http.StatusConflict, "version conflict")
+		}
+	}
 	title, markdown := d.Title, d.Markdown
 	expires := d.ExpiresAt
 	if req.Title != nil {
@@ -159,8 +168,19 @@ func (s *Server) updateDoc(rawID string, req updateReq) (store.Doc, error) {
 		}
 		newHash = h
 	}
-	if err := s.store.Update(d.ID, title, markdown, expires); err != nil {
-		return store.Doc{}, apiError(http.StatusInternalServerError, "update failed")
+	changedContent := title != d.Title || markdown != d.Markdown
+	changedExpiry := expires != d.ExpiresAt
+	if changedContent || changedExpiry {
+		base := int64(0)
+		if req.BaseVersion != nil {
+			base = *req.BaseVersion
+		}
+		if err := s.store.Update(d.ID, title, markdown, expires, base); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				return store.Doc{}, apiError(http.StatusConflict, "version conflict")
+			}
+			return store.Doc{}, apiError(http.StatusInternalServerError, "update failed")
+		}
 	}
 	if req.Password != nil {
 		if *req.Password == "" {
@@ -176,6 +196,65 @@ func (s *Server) updateDoc(rawID string, req updateReq) (store.Doc, error) {
 	d, err = s.store.Get(d.ID)
 	if err != nil {
 		return store.Doc{}, apiError(http.StatusInternalServerError, "update failed")
+	}
+	return d, nil
+}
+
+// listRevisions returns revision metadata for a document, newest first.
+func (s *Server) listRevisions(rawID string) ([]store.Revision, error) {
+	d, err := s.lookupDoc(rawID)
+	if err != nil {
+		return nil, err
+	}
+	revs, err := s.store.ListRevisions(d.ID)
+	if err != nil {
+		return nil, apiError(http.StatusInternalServerError, "list revisions failed")
+	}
+	return revs, nil
+}
+
+// getDocRevision returns head metadata plus one historical revision.
+func (s *Server) getDocRevision(rawID string, version int64) (store.Doc, store.Revision, error) {
+	if version <= 0 {
+		return store.Doc{}, store.Revision{}, apiError(http.StatusBadRequest, "invalid version")
+	}
+	d, err := s.lookupDoc(rawID)
+	if err != nil {
+		return store.Doc{}, store.Revision{}, err
+	}
+	rev, err := s.store.GetRevision(d.ID, version)
+	if errors.Is(err, store.ErrNotFound) {
+		return store.Doc{}, store.Revision{}, apiError(http.StatusNotFound, "version not found")
+	}
+	if err != nil {
+		return store.Doc{}, store.Revision{}, apiError(http.StatusInternalServerError, "get revision failed")
+	}
+	return d, rev, nil
+}
+
+// restoreDoc copies an old revision into a new head revision, preserving
+// password and expiry metadata and immutable history.
+func (s *Server) restoreDoc(rawID string, version int64) (store.Doc, error) {
+	if version <= 0 {
+		return store.Doc{}, apiError(http.StatusBadRequest, "version is required")
+	}
+	d, err := s.lookupDoc(rawID)
+	if err != nil {
+		return store.Doc{}, err
+	}
+	rev, err := s.store.GetRevision(d.ID, version)
+	if errors.Is(err, store.ErrNotFound) {
+		return store.Doc{}, apiError(http.StatusNotFound, "version not found")
+	}
+	if err != nil {
+		return store.Doc{}, apiError(http.StatusInternalServerError, "restore failed")
+	}
+	if err := s.store.Update(d.ID, rev.Title, rev.Markdown, d.ExpiresAt, 0); err != nil {
+		return store.Doc{}, apiError(http.StatusInternalServerError, "restore failed")
+	}
+	d, err = s.store.Get(d.ID)
+	if err != nil {
+		return store.Doc{}, apiError(http.StatusInternalServerError, "restore failed")
 	}
 	return d, nil
 }

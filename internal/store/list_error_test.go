@@ -32,7 +32,7 @@ func (badConn) QueryContext(
 
 type unscannableRows struct{ sent bool }
 
-func (r *unscannableRows) Columns() []string { return make([]string, 8) }
+func (r *unscannableRows) Columns() []string { return make([]string, 9) }
 func (r *unscannableRows) Close() error      { return nil }
 func (r *unscannableRows) Next(dest []driver.Value) error {
 	if r.sent {
@@ -42,6 +42,7 @@ func (r *unscannableRows) Next(dest []driver.Value) error {
 	dest[0], dest[1], dest[2], dest[3] = "id", "title", "", ""
 	dest[4], dest[5], dest[6] = int64(0), int64(0), int64(0)
 	dest[7] = "not-a-number" // fails the scan into Doc.ViewCount
+	dest[8] = int64(1)
 	return nil
 }
 

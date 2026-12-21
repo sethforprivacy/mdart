@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
@@ -115,14 +116,14 @@ func TestStoreCRUDOrderingAndCleanup(t *testing.T) {
 	if !got.Expired(time.Unix(base-40, 0)) || got.Expired(time.Unix(base-60, 0)) || got.Protected() {
 		t.Errorf("Doc helpers mismatch: expired=%v protected=%v", got.Expired(time.Unix(base-40, 0)), got.Protected())
 	}
-	if err := st.Update("a", "A2", "new markdown", base+500); err != nil {
+	if err := st.Update("a", "A2", "new markdown", base+500, 0); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
 	got, _ = st.Get("a")
 	if got.Title != "A2" || got.Markdown != "new markdown" || got.ExpiresAt != base+500 {
 		t.Errorf("Update result = %+v", got)
 	}
-	if err := st.Update("missing", "x", "y", 0); err != ErrNotFound {
+	if err := st.Update("missing", "x", "y", 0, 0); err != ErrNotFound {
 		t.Errorf("Update missing = %v", err)
 	}
 
@@ -190,5 +191,53 @@ func TestStoreCRUDOrderingAndCleanup(t *testing.T) {
 	// Open fails clearly when the parent directory is missing.
 	if _, err := Open(Config{DBPath: filepath.Join(t.TempDir(), "nope", "mdart.db")}); err == nil {
 		t.Error("Open in missing directory succeeded")
+	}
+}
+
+func TestSQLiteLegacyMigrationAndBackfill(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy: %v", err)
+	}
+	const legacySchema = `CREATE TABLE docs (
+  id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', markdown TEXT NOT NULL,
+  password_hash TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL, expires_at INTEGER NOT NULL DEFAULT 0,
+  view_count INTEGER NOT NULL DEFAULT 0)`
+	if _, err := db.Exec(legacySchema); err != nil {
+		t.Fatalf("legacy schema: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO docs (id,title,markdown,created_at,updated_at) VALUES ('old','Old','legacy body',100,100)`); err != nil {
+		t.Fatalf("legacy insert: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(Config{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("Open migrated: %v", err)
+	}
+	got, err := st.Get("old")
+	if err != nil || got.Version != 1 || got.Markdown != "legacy body" {
+		t.Fatalf("migrated doc = %+v, %v", got, err)
+	}
+	revs, err := st.ListRevisions("old")
+	if err != nil || len(revs) != 1 || revs[0].Version != 1 || revs[0].Title != "Old" {
+		t.Fatalf("backfilled revisions = %+v, %v", revs, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Reopening must not duplicate the backfilled revision.
+	st, err = Open(Config{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer st.Close()
+	revs, err = st.ListRevisions("old")
+	if err != nil || len(revs) != 1 {
+		t.Fatalf("reopen revisions = %+v, %v", revs, err)
 	}
 }

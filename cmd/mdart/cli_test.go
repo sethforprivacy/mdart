@@ -380,3 +380,77 @@ func restoreEnv(key, value string, existed bool) {
 		_ = os.Unsetenv(key)
 	}
 }
+
+func TestCLIVersionsRestoreAndExport(t *testing.T) {
+	_, _ = newCLIServer(t)
+	dir := t.TempDir()
+	v1 := filepath.Join(dir, "v1.md")
+	v2 := filepath.Join(dir, "v2.md")
+	if err := os.WriteFile(v1, []byte("# Version One\n\nFirst body\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(v2, []byte("# Version Two\n\nSecond body\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out := captureStdout(t, func() { publish([]string{v1}) })
+	id := entityID(t, out)
+
+	out = captureStdout(t, func() {
+		update([]string{"--title", "Version Two", "--base-version", "1", id, v2})
+	})
+	if !strings.Contains(out, "updated https://md.example.com/p/"+id) {
+		t.Fatalf("update output = %q", out)
+	}
+
+	// get reports the current version; --version reads the historical snapshot.
+	out = captureStdout(t, func() { get([]string{id}) })
+	if !strings.Contains(out, "version:   2") {
+		t.Errorf("get current version output = %q", out)
+	}
+	out = captureStdout(t, func() { get([]string{"--version", "1", "--content", id}) })
+	if !strings.Contains(out, "version:   1") || !strings.Contains(out, "First body") || strings.Contains(out, "Second body") {
+		t.Errorf("get historical output = %q", out)
+	}
+
+	out = captureStdout(t, func() { versions([]string{id}) })
+	if !strings.Contains(out, "VERSION") || !strings.Contains(out, "Version Two") || !strings.Contains(out, "Version One") {
+		t.Errorf("versions output = %q", out)
+	}
+
+	// Markdown and plain-text export to stdout and files.
+	out = captureStdout(t, func() { exportDoc([]string{"--format", "md", id}) })
+	if out != "# Version Two\n\nSecond body\n" {
+		t.Errorf("export md stdout = %q", out)
+	}
+	out = captureStdout(t, func() { exportDoc([]string{"--format", "txt", id}) })
+	if !strings.Contains(out, "Version Two") || !strings.Contains(out, "Second body") || strings.Contains(out, "# Version") {
+		t.Errorf("export txt stdout = %q", out)
+	}
+	mdOut := filepath.Join(dir, "out.md")
+	out = captureStdout(t, func() { exportDoc([]string{"--format", "md", "-o", mdOut, id}) })
+	if !strings.Contains(out, "wrote "+mdOut) {
+		t.Errorf("export -o output = %q", out)
+	}
+	if got, _ := os.ReadFile(mdOut); string(got) != "# Version Two\n\nSecond body\n" {
+		t.Errorf("exported md file = %q", got)
+	}
+	txtOut := filepath.Join(dir, "out.txt")
+	out = captureStdout(t, func() { exportDoc([]string{"--format", "text", "-o", txtOut, id}) })
+	if !strings.Contains(out, "wrote "+txtOut) {
+		t.Errorf("export txt -o output = %q", out)
+	}
+	if got, _ := os.ReadFile(txtOut); !strings.Contains(string(got), "Second body") {
+		t.Errorf("exported txt file = %q", got)
+	}
+
+	// Restore version 1 as a new head revision (version 3).
+	out = captureStdout(t, func() { restore([]string{id, "1"}) })
+	if !strings.Contains(out, "restored https://md.example.com/p/"+id+" to version 1 (now version 3)") {
+		t.Errorf("restore output = %q", out)
+	}
+	out = captureStdout(t, func() { get([]string{"--content", id}) })
+	if !strings.Contains(out, "version:   3") || !strings.Contains(out, "First body") {
+		t.Errorf("get after restore = %q", out)
+	}
+}

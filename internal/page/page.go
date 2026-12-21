@@ -20,11 +20,12 @@ var (
 
 // PageData is the model for the reader page.
 type PageData struct {
-	Title  string
-	Meta   string        // small muted line under the title (e.g. date)
-	Body   template.HTML // rendered markdown fragment (trusted)
-	RawURL string        // link to the raw markdown endpoint
-	Views  int
+	Title   string
+	Meta    string        // small muted line under the title (e.g. date)
+	Body    template.HTML // rendered markdown fragment (trusted)
+	RawURL  string        // link to the raw markdown endpoint
+	TextURL string        // link to the plain-text export endpoint
+	Views   int
 }
 
 // UnlockData is the model for the password gate form.

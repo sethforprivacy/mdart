@@ -54,19 +54,51 @@ hr{border:none; border-top:1px solid var(--line); margin:2rem 0}
 input[type=checkbox]{margin-right:.4rem}
 .doc-title{font-size:2.25rem; line-height:1.15; margin:0 0 .5rem}
 .doc-meta{color:var(--muted); font-size:.85rem; margin-bottom:2.5rem}
+.toolbar{display:flex; justify-content:flex-end; margin-bottom:1rem; position:relative}
+.export{position:relative}
+.export summary{list-style:none; cursor:pointer; border:1px solid var(--line); border-radius:8px; padding:.4rem .75rem; font-size:.85rem; color:var(--fg); background:var(--bg); user-select:none}
+.export summary::-webkit-details-marker{display:none}
+.export summary:hover,.export[open] summary{border-color:var(--accent); color:var(--accent)}
+.menu{position:absolute; right:0; top:calc(100% + .35rem); min-width:11rem; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:.35rem; box-shadow:0 8px 24px rgba(0,0,0,.12); display:flex; flex-direction:column; z-index:10}
+.menu a,.menu button{display:block; width:100%; text-align:left; padding:.45rem .6rem; border:none; background:none; color:var(--fg); font:inherit; font-size:.88rem; border-radius:6px; cursor:pointer; text-decoration:none}
+.menu a:hover,.menu button:hover{background:var(--code-bg); color:var(--fg)}
 footer{
   margin-top:3.5rem; padding-top:1.25rem; border-top:1px solid var(--line);
   color:var(--muted); font-size:.8rem;
 }
 footer a{color:var(--muted)}
+@media print{
+  .toolbar, footer{display:none}
+  body{background:#fff; color:#000; font-size:11pt; line-height:1.5}
+  .wrap{max-width:none; padding:0}
+  a{color:inherit; text-decoration:none}
+  pre, blockquote, img, tr{break-inside:avoid}
+  pre{white-space:pre-wrap; word-wrap:break-word; border:1px solid #ccc}
+}
 </style>
 </head>
 <body>
 <main class="wrap">
+<div class="toolbar">
+<details class="export">
+<summary>Export</summary>
+<div class="menu">
+<a href="{{.RawURL}}?download=1">Markdown (.md)</a>
+<a href="{{.TextURL}}?download=1">Plain text (.txt)</a>
+<button type="button" class="export-pdf">PDF (print)</button>
+</div>
+</details>
+</div>
 {{if .Title}}<h1 class="doc-title">{{.Title}}</h1>{{end}}
 {{if .Meta}}<div class="doc-meta">{{.Meta}}</div>{{end}}
 <article>{{.Body}}</article>
-<footer>Published with <a href="/">mdart</a>{{if .RawURL}} &middot; <a href="{{.RawURL}}">Raw</a>{{end}}{{if .Views}} &middot; {{.Views}} view{{if ne .Views 1}}s{{end}}{{end}}</footer>
+<footer>Published with <a href="/">mdart</a>{{if .RawURL}} &middot; <a href="{{.RawURL}}">Raw</a>{{end}}{{if .TextURL}} &middot; <a href="{{.TextURL}}">Text</a>{{end}}{{if .Views}} &middot; {{.Views}} view{{if ne .Views 1}}s{{end}}{{end}}</footer>
 </main>
+<script>
+document.querySelector('.export-pdf').addEventListener('click', function () {
+  document.querySelector('.export').open = false;
+  window.print();
+});
+</script>
 </body>
 </html>{{end}}

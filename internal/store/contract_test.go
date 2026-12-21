@@ -42,7 +42,7 @@ func runContract(t *testing.T, open func(t *testing.T) Store) {
 		if err := st.Create(Doc{ID: "doc1", Title: "T", Markdown: "m", CreatedAt: now, UpdatedAt: now}); err != nil {
 			t.Fatalf("Create: %v", err)
 		}
-		if err := st.Update("doc1", "T2", "m2", now+3600); err != nil {
+		if err := st.Update("doc1", "T2", "m2", now+3600, 0); err != nil {
 			t.Fatalf("Update: %v", err)
 		}
 		got, _ := st.Get("doc1")
@@ -94,6 +94,80 @@ func runContract(t *testing.T, open func(t *testing.T) Store) {
 			t.Fatalf("Count = %d, want 1", n)
 		}
 	})
+	t.Run("RevisionsAndConflict", func(t *testing.T) {
+		st := open(t)
+		now := time.Now().Unix()
+		if err := st.Create(Doc{ID: "rev1", Title: "V1", Markdown: "one", CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		got, _ := st.Get("rev1")
+		if got.Version != 1 {
+			t.Fatalf("Version = %d, want 1", got.Version)
+		}
+		if err := st.Update("rev1", "V2", "two", 0, 0); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		got, _ = st.Get("rev1")
+		if got.Version != 2 || got.Title != "V2" || got.Markdown != "two" {
+			t.Fatalf("updated head: %+v", got)
+		}
+		// Metadata-only update keeps the version and does not append a revision.
+		if err := st.Update("rev1", "V2", "two", now+60, 2); err != nil {
+			t.Fatalf("metadata Update: %v", err)
+		}
+		got, _ = st.Get("rev1")
+		if got.Version != 2 || got.ExpiresAt != now+60 {
+			t.Fatalf("metadata-only update changed version: %+v", got)
+		}
+		// Stale base version conflicts.
+		if err := st.Update("rev1", "V3", "three", 0, 1); err != ErrConflict {
+			t.Fatalf("stale Update = %v, want ErrConflict", err)
+		}
+		if err := st.Update("rev1", "V3", "three", 0, 2); err != nil {
+			t.Fatalf("current Update: %v", err)
+		}
+		revs, err := st.ListRevisions("rev1")
+		if err != nil || len(revs) != 3 {
+			t.Fatalf("ListRevisions = %+v, %v; want 3", revs, err)
+		}
+		if revs[0].Version != 3 || revs[0].Markdown != "" {
+			t.Fatalf("revision list order/omit body: %+v", revs[0])
+		}
+		rev, err := st.GetRevision("rev1", 1)
+		if err != nil || rev.Title != "V1" || rev.Markdown != "one" {
+			t.Fatalf("GetRevision(1) = %+v, %v", rev, err)
+		}
+		if _, err := st.GetRevision("rev1", 99); err != ErrNotFound {
+			t.Fatalf("GetRevision missing = %v, want ErrNotFound", err)
+		}
+		if err := st.Rotate("rev1", "rev2"); err != nil {
+			t.Fatalf("Rotate: %v", err)
+		}
+		if _, err := st.GetRevision("rev1", 1); err != ErrNotFound {
+			t.Fatalf("old id revision = %v, want ErrNotFound", err)
+		}
+		if rev, err := st.GetRevision("rev2", 1); err != nil || rev.Markdown != "one" {
+			t.Fatalf("rotated revision = %+v, %v", rev, err)
+		}
+		if err := st.Delete("rev2"); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		revs, err = st.ListRevisions("rev2")
+		if err != nil || len(revs) != 0 {
+			t.Fatalf("revisions survived delete: %+v, %v", revs, err)
+		}
+		// Cleanup removes revisions too.
+		if err := st.Create(Doc{ID: "rev3", Markdown: "x", CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := st.DeleteOlderThan(time.Unix(now+10, 0)); err != nil || n != 1 {
+			t.Fatalf("DeleteOlderThan = %d, %v", n, err)
+		}
+		if revs, err := st.ListRevisions("rev3"); err != nil || len(revs) != 0 {
+			t.Fatalf("revisions survived cleanup: %+v, %v", revs, err)
+		}
+	})
+
 	t.Run("ErrorsAfterClose", func(t *testing.T) {
 		st := open(t)
 		if err := st.Close(); err != nil {
@@ -102,7 +176,7 @@ func runContract(t *testing.T, open func(t *testing.T) Store) {
 		now := time.Now()
 		checks := map[string]error{
 			"Create":        st.Create(Doc{ID: "x", Markdown: "m", CreatedAt: now.Unix(), UpdatedAt: now.Unix()}),
-			"Update":        st.Update("x", "t", "m", 0),
+			"Update":        st.Update("x", "t", "m", 0, 0),
 			"SetPassword":   st.SetPassword("x", "salt:hash"),
 			"ClearPassword": st.ClearPassword("x"),
 			"Rotate":        st.Rotate("x", "y"),
@@ -128,6 +202,12 @@ func runContract(t *testing.T, open func(t *testing.T) Store) {
 		}
 		if _, err := st.DeleteOlderThan(now); err == nil {
 			t.Fatal("DeleteOlderThan on a closed store = nil, want error")
+		}
+		if _, err := st.ListRevisions("x"); err == nil {
+			t.Fatal("ListRevisions on a closed store = nil, want error")
+		}
+		if _, err := st.GetRevision("x", 1); err == nil {
+			t.Fatal("GetRevision on a closed store = nil, want error")
 		}
 		st.Touch("x") // best-effort: must not panic
 	})
@@ -188,7 +268,7 @@ func TestContractPostgres(t *testing.T) {
 		if !strings.HasSuffix(name, "_test") {
 			t.Fatalf("refusing to truncate database %q: name must end in _test", name)
 		}
-		if _, err := st.(*postgres).db.Exec("TRUNCATE docs"); err != nil {
+		if _, err := st.(*postgres).db.Exec("TRUNCATE revisions, docs"); err != nil {
 			t.Fatalf("truncate: %v", err)
 		}
 		return st
