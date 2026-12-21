@@ -127,9 +127,10 @@ func serve(args []string) {
 	_ = fs.Parse(args)
 
 	// With OIDC the static token is optional; without it /mcp is JWT-only and
-	// the REST API/CLI answer "no API token configured".
-	if len(*apiToken) < minSecretLen && strings.TrimSpace(*oidcIssuer) == "" {
-		fail(fmt.Sprintf("serve: MDART_API_TOKEN must be at least %d characters (generate with: openssl rand -hex 32)", minSecretLen))
+	// the REST API/CLI answer "no API token configured". A static token that is
+	// set must always meet the minimum length.
+	if err := validateTokenConfig(*apiToken, *oidcIssuer); err != nil {
+		fail("serve: " + err.Error())
 	}
 	if len(*cookieSecret) < minSecretLen {
 		fail(fmt.Sprintf("serve: MDART_COOKIE_SECRET must be at least %d characters (generate with: openssl rand -hex 32)", minSecretLen))
@@ -703,6 +704,17 @@ func unmarshal(data []byte, v any) {
 	if err := json.Unmarshal(data, v); err != nil {
 		fail(fmt.Sprintf("bad response: %v", err))
 	}
+}
+
+func validateTokenConfig(apiToken, oidcIssuer string) error {
+	hasOIDC := strings.TrimSpace(oidcIssuer) != ""
+	if apiToken == "" && !hasOIDC {
+		return fmt.Errorf("MDART_API_TOKEN must be at least %d characters (generate with: openssl rand -hex 32)", minSecretLen)
+	}
+	if apiToken != "" && len(apiToken) < minSecretLen {
+		return fmt.Errorf("MDART_API_TOKEN must be at least %d characters (generate with: openssl rand -hex 32)", minSecretLen)
+	}
+	return nil
 }
 
 func oidcAudiences(raw, baseURL string) []string {

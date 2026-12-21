@@ -113,3 +113,32 @@ func TestOIDCAudiences(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateTokenConfig(t *testing.T) {
+	valid := strings.Repeat("a", minSecretLen)
+	cases := []struct {
+		name      string
+		token     string
+		issuer    string
+		wantError bool
+	}{
+		{"missing token and oidc", "", "", true},
+		{"short token without oidc", "abc", "", true},
+		{"short token with oidc", "abc", "https://idp.example.com", true},
+		{"whitespace oidc is not enabled", "", "  ", true},
+		{"empty token with oidc", "", "https://idp.example.com", false},
+		{"valid token without oidc", valid, "", false},
+		{"valid token with oidc", valid, "https://idp.example.com", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateTokenConfig(tc.token, tc.issuer)
+			if tc.wantError && (err == nil || !strings.Contains(err.Error(), "MDART_API_TOKEN must be at least")) {
+				t.Fatalf("validateTokenConfig(%q, %q) = %v, want minimum-length error", tc.token, tc.issuer, err)
+			}
+			if !tc.wantError && err != nil {
+				t.Fatalf("validateTokenConfig(%q, %q) = %v, want nil", tc.token, tc.issuer, err)
+			}
+		})
+	}
+}

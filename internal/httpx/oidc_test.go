@@ -144,7 +144,7 @@ func TestOIDCRejectsWrongIssuer(t *testing.T) {
 func TestOIDCRejectsUnsigned(t *testing.T) {
 	iss := newOIDCTestIssuer(t)
 	v := newTestVerifier(t, iss)
-	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"at+jwt"}`))
 	payload, err := json.Marshal(iss.claims())
 	if err != nil {
 		t.Fatalf("claims: %v", err)
